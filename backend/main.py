@@ -483,7 +483,7 @@ async def _handle_paypal_subscription_event(event: Dict[str, Any]) -> Dict[str, 
     resource = event.get("resource") or {}
     token = await _paypal_access_token()
 
-    if event_type == "PAYMENT.SALE.COMPLETED":
+    if event_type in {"PAYMENT.SALE.COMPLETED", "BILLING.SUBSCRIPTION.PAYMENT.SUCCEEDED"}:
         subscription_id = str(resource.get("billing_agreement_id") or resource.get("subscription_id") or "")
         sale_id = str(resource.get("id") or "")
         if not subscription_id or not sale_id:
@@ -1843,6 +1843,7 @@ SUBSCRIPTION_WEBHOOK_EVENTS = [
     "BILLING.SUBSCRIPTION.SUSPENDED",
     "BILLING.SUBSCRIPTION.EXPIRED",
     "BILLING.SUBSCRIPTION.PAYMENT.FAILED",
+    "BILLING.SUBSCRIPTION.PAYMENT.SUCCEEDED",
     "PAYMENT.SALE.COMPLETED",
     "PAYMENT.SALE.REFUNDED",
     "PAYMENT.SALE.REVERSED",
