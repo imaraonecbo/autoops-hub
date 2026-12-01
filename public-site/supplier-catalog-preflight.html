@@ -42,7 +42,7 @@ section{padding:30px 0}.title{font-size:27px;letter-spacing:-.035em;margin:0 0 8
 <section>
 <h2 class="title">Example input</h2><p class="sub">This fictional file contains a duplicate SKU and an invalid price. AutoOps reports the conflict rather than guessing which row is correct.</p>
 <pre class="code">sku,name,price,stock
-00412,Widget,1.299,00,4
+00412,Widget,"1.299,00",4
 00412,Widget updated,$15.00,7
 B-2,Gadget,not-a-price,3</pre>
 <div class="notice">For a real CSV, quote fields that contain commas, for example <code>"1.299,00"</code>. Keep SKUs and barcodes as text in Excel; if Excel has already converted a numeric identifier and removed leading zeros, the original zeros cannot be reliably reconstructed.</div>
