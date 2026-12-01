@@ -161,10 +161,21 @@ def _normalize_table_headers(headers: list[str], rows: list[list[str]]) -> tuple
     return renamed, [row[:len(headers)] for row in out]
 
 def _money(value: str) -> tuple[str, bool]:
-    cleaned = re.sub(r"[$€£¥,\s]", "", value or "")
+    # Parse common international formats without silently turning 1.299,00 into 1.30.
+    cleaned = re.sub(r"[$€£¥\s]", "", value or "")
     cleaned = re.sub(r"(?i)(usd|eur|gbp|kes|ksh)", "", cleaned)
     if not cleaned:
         return "", True
+    if "," in cleaned and "." in cleaned:
+        # The right-most separator is the decimal separator; the other is grouping.
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif "," in cleaned:
+        # A three-digit trailing group is conventionally a thousands separator.
+        tail = cleaned.rsplit(",", 1)[-1]
+        cleaned = cleaned.replace(",", "") if len(tail) == 3 else cleaned.replace(",", ".")
     try:
         amount = Decimal(cleaned)
         if not amount.is_finite():
@@ -203,26 +214,30 @@ def _normalize_catalog(headers: list[str], rows: list[list[str]], tier: str, she
             row[pos["inventory_quantity"]] = ""
         normalized.append(row)
     sku_idx = pos["product_sku"]
-    last_by_sku: dict[str, list[str]] = {}
-    without_sku: list[list[str]] = []
-    for row in normalized:
+    first_sku_row: dict[str, int] = {}
+    duplicate_sku_rows: list[int] = []
+    for row_number, row in enumerate(normalized, start=2):
         sku = row[sku_idx].casefold()
         if sku:
-            duplicate_skus += 1 if sku in last_by_sku else 0
-            last_by_sku[sku] = row
-        else:
-            without_sku.append(row)
-    if duplicate_skus:
-        normalized = without_sku + list(last_by_sku.values())
+            if sku in first_sku_row:
+                duplicate_sku_rows.append(row_number)
+            else:
+                first_sku_row[sku] = row_number
+    duplicate_skus = len(duplicate_sku_rows)
+    # Preserve every input row. A conflicting SKU can represent a legitimate variant
+    # or a price/stock conflict; silently choosing the last row would destroy data.
     _check_row_limit(len(rows), tier)
     summary = {
         "operation": "catalog_normalize", "rows_received": len(rows), "rows_output": len(normalized),
-        "columns": len(headers), "duplicate_skus_resolved": duplicate_skus,
+        "columns": len(headers), "duplicate_skus_detected": duplicate_skus,
+        "duplicate_sku_rows": duplicate_sku_rows,
         "invalid_prices": invalid_price, "invalid_inventory_values": invalid_inventory,
-        "sheet_rows": sheet_counts, "sync_status": "normalized_export_ready",
-        "note": "This prepares a catalog export for synchronization. No external commerce platform is modified by this file-only operation.",
+        "sheet_rows": sheet_counts, "sync_status": "review_required" if duplicate_skus or invalid_price or invalid_inventory else "normalized_export_ready",
+        "note": "All input rows are preserved. Review duplicate SKU and data-quality flags before importing; this file-only operation never modifies an external store.",
     }
-    summary["quality_flags"] = ([f"{invalid_price} row(s) had unparseable prices"] if invalid_price else []) + ([f"{invalid_inventory} row(s) had invalid inventory values"] if invalid_inventory else [])
+    summary["quality_flags"] = (
+        [f"{duplicate_skus} duplicate SKU row(s) require review"] if duplicate_skus else []
+    ) + ([f"{invalid_price} row(s) had unparseable prices"] if invalid_price else []) + ([f"{invalid_inventory} row(s) had invalid inventory values"] if invalid_inventory else [])
     return {"job_type": "merchant_catalog_normalize", "output_format": "csv", "rows_cleaned": len(normalized), "formatted_result": _csv_output(headers, normalized), "summary": summary}
 
 def _normalize_orders(headers: list[str], rows: list[list[str]], tier: str, sheet_counts: dict[str, int]) -> dict[str, Any]:
