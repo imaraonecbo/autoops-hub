@@ -67,12 +67,25 @@ class MultiFormatProcessorTests(unittest.TestCase):
         rows = list(__import__("csv").reader(io.StringIO(result["formatted_result"])))
         header = rows[0]
         sku_idx, name_idx, price_idx, stock_idx = [header.index(key) for key in ("product_sku", "product_name", "price", "inventory_quantity")]
-        self.assertEqual(result["summary"]["duplicate_skus_resolved"], 1)
+        self.assertEqual(result["summary"]["duplicate_skus_detected"], 1)
+        self.assertEqual(result["summary"]["duplicate_sku_rows"], [3])
         self.assertEqual(result["summary"]["invalid_prices"], 1)
+        self.assertEqual(result["summary"]["sync_status"], "review_required")
+        self.assertEqual(len(rows), 4)  # Header plus all three source rows are preserved.
         self.assertEqual(rows[1][sku_idx], "A-1")
-        self.assertEqual(rows[1][name_idx], "Widget Updated")
-        self.assertEqual(rows[1][price_idx], "15.00")
-        self.assertEqual(rows[1][stock_idx], "7")
+        self.assertEqual(rows[1][name_idx], "Widget")
+        self.assertEqual(rows[1][price_idx], "12.50")
+        self.assertEqual(rows[2][name_idx], "Widget Updated")
+        self.assertEqual(rows[2][price_idx], "15.00")
+        self.assertEqual(rows[3][sku_idx], "B-2")
+
+    def test_catalog_parses_european_decimal_and_preserves_conflicting_sku_rows(self):
+        content = "sku,name,price,stock\\n00412,Widget,1.299,00,4\\n".replace("1.299,00", '"1.299,00"').encode()
+        result = fp.process_data_file("catalog.csv", content, "tier_3_129", "catalog_normalize")
+        rows = list(__import__("csv").reader(io.StringIO(result["formatted_result"])))
+        self.assertEqual(rows[1][0], "00412")
+        self.assertEqual(rows[1][2], "1299.00")
+        self.assertEqual(result["summary"]["duplicate_skus_detected"], 0)
 
     def test_ultimate_order_export_normalizes_money_phone_address_and_currency(self):
         content = b"shipping_address,phone_number,total,currency\n  12 Main   Street ,+1 (555) 123-4567,$1,200.50,usd\n"
