@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from supabase import create_client, Client
 import httpx
-from uuid import UUID
+from uuid import UUID, uuid4
 from datetime import datetime, timezone
 
 # Initialize elite structured logging
@@ -590,10 +590,17 @@ async def crypto_webhook(request: Request):
 # ----------------------------------------------------------------------------
 # Customer portal: sign-up, sign-in, PayPal checkout, job history and reports
 # ----------------------------------------------------------------------------
+# Legacy one-time credit-pack mapping is retained only for already-created historical orders.
 TIERS = {
     "tier_1_51": ("79.00", "Basic"),
     "tier_2_83": ("149.00", "Scale"),
     "tier_3_129": ("299.00", "Ultimate"),
+}
+# New customer checkout uses these monthly subscription plans.
+SUBSCRIPTION_TIERS = {
+    "tier_1_51": {"amount": "9.00", "label": "Starter", "monthly_jobs": 30, "max_rows": 2500},
+    "tier_2_83": {"amount": "19.00", "label": "Team", "monthly_jobs": 150, "max_rows": 25000},
+    "tier_3_129": {"amount": "49.00", "label": "Operations", "monthly_jobs": 500, "max_rows": 250000},
 }
 TIER_LIMITS = {
     "free": {"included_jobs": 2, "max_rows": 100, "label": "Free"},
@@ -1640,6 +1647,295 @@ async def paypal_public_config(response: Response):
     # the client secret and webhook ID are never returned.
     return {"enabled": True, "mode": mode, "currency": "USD", "client_id": PAYPAL_CLIENT_ID}
 
+
+
+
+SUBSCRIPTION_WEBHOOK_EVENTS = [
+    "BILLING.SUBSCRIPTION.CREATED",
+    "BILLING.SUBSCRIPTION.ACTIVATED",
+    "BILLING.SUBSCRIPTION.UPDATED",
+    "BILLING.SUBSCRIPTION.CANCELLED",
+    "BILLING.SUBSCRIPTION.SUSPENDED",
+    "BILLING.SUBSCRIPTION.EXPIRED",
+    "BILLING.SUBSCRIPTION.PAYMENT.FAILED",
+    "PAYMENT.SALE.COMPLETED",
+    "PAYMENT.SALE.REFUNDED",
+    "PAYMENT.SALE.REVERSED",
+]
+
+async def _paypal_request(method: str, path: str, token: str, *, json_body: Optional[Dict[str, Any]] = None,
+                          request_id: Optional[str] = None) -> Dict[str, Any]:
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+    if json_body is not None:
+        headers["Content-Type"] = "application/json"
+    if request_id:
+        headers["PayPal-Request-Id"] = request_id
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+            response = await client.request(method, PAYPAL_API_BASE + path, headers=headers, json=json_body)
+            response.raise_for_status()
+            return response.json() if response.content else {}
+    except httpx.HTTPStatusError as exc:
+        logger.error("PayPal API returned HTTP %s for %s %s: %s",
+                     exc.response.status_code, method, path, exc.response.text[:1200])
+        raise HTTPException(status_code=502, detail="PayPal could not complete the billing request. No subscription was activated.")
+    except httpx.HTTPError:
+        logger.exception("PayPal request failed for %s %s.", method, path)
+        raise HTTPException(status_code=503, detail="PayPal is temporarily unreachable. Please retry.")
+
+async def _ensure_paypal_subscription_webhook_events(token: str) -> None:
+    """Keep the configured live webhook subscribed to both legacy captures and recurring-billing events."""
+    if not PAYPAL_WEBHOOK_ID:
+        raise HTTPException(status_code=503, detail="The live PayPal webhook ID is not configured.")
+    webhook = await _paypal_request("GET", "/v1/notifications/webhooks/" + quote(PAYPAL_WEBHOOK_ID, safe=""), token)
+    existing = webhook.get("event_types") or []
+    existing_names = {str(item.get("name")) for item in existing if isinstance(item, dict)}
+    missing = [name for name in SUBSCRIPTION_WEBHOOK_EVENTS if name not in existing_names]
+    if missing:
+        merged = [{"name": str(item.get("name"))} for item in existing if isinstance(item, dict) and item.get("name")]
+        merged_names = {item["name"] for item in merged}
+        merged.extend({"name": name} for name in missing if name not in merged_names)
+        try:
+            await _paypal_request("PATCH", "/v1/notifications/webhooks/" + quote(PAYPAL_WEBHOOK_ID, safe=""),
+                                  token, json_body=[{"op": "replace", "path": "/event_types", "value": merged}])
+        except HTTPException:
+            logger.exception("Could not add recurring billing events to the existing PayPal webhook.")
+            raise HTTPException(status_code=503, detail="The PayPal webhook must accept recurring subscription events before subscriptions can be sold.")
+
+async def _ensure_paypal_subscription_plans(token: str) -> Dict[str, Dict[str, Any]]:
+    """Create PayPal product/plans once and persist their IDs; retries use PayPal idempotency keys."""
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Subscription billing requires the connected database.")
+    try:
+        stored = supabase.table("autoops_billing_plans").select("*").eq("active", True).execute().data or []
+        by_tier = {str(row.get("tier")): row for row in stored}
+        product_id = next((str(row.get("paypal_product_id")) for row in stored if row.get("paypal_product_id")), "")
+        if not product_id:
+            product = await _paypal_request(
+                "POST", "/v1/catalogs/products", token,
+                request_id="autoops-product-v1",
+                json_body={
+                    "name": "AutoOps Hub Monthly Operations",
+                    "description": "Monthly access to AutoOps Hub data operations and file-processing workflows.",
+                    "type": "SERVICE",
+                    "category": "SOFTWARE",
+                },
+            )
+            product_id = str(product.get("id") or "")
+            if not product_id:
+                raise HTTPException(status_code=502, detail="PayPal did not return a product ID.")
+        result: Dict[str, Dict[str, Any]] = {}
+        for tier, plan in SUBSCRIPTION_TIERS.items():
+            row = by_tier.get(tier)
+            if row and row.get("paypal_plan_id"):
+                result[tier] = row
+                continue
+            amount = plan["amount"]
+            created = await _paypal_request(
+                "POST", "/v1/billing/plans", token,
+                request_id="autoops-" + tier + "-monthly-v1",
+                json_body={
+                    "product_id": product_id,
+                    "name": "AutoOps Hub " + plan["label"] + " Monthly",
+                    "description": "Monthly subscription: " + str(plan["monthly_jobs"]) + " processing jobs and plan-specific file limits.",
+                    "status": "ACTIVE",
+                    "billing_cycles": [{
+                        "frequency": {"interval_unit": "MONTH", "interval_count": 1},
+                        "tenure_type": "REGULAR",
+                        "sequence": 1,
+                        "total_cycles": 0,
+                        "pricing_scheme": {"fixed_price": {"value": amount, "currency_code": "USD"}},
+                    }],
+                    "payment_preferences": {
+                        "auto_bill_outstanding": True,
+                        "setup_fee": {"value": "0.00", "currency_code": "USD"},
+                        "setup_fee_failure_action": "CONTINUE",
+                        "payment_failure_threshold": 2,
+                    },
+                },
+            )
+            plan_id = str(created.get("id") or "")
+            if not plan_id:
+                raise HTTPException(status_code=502, detail="PayPal did not return a billing plan ID.")
+            saved = supabase.table("autoops_billing_plans").upsert({
+                "tier": tier, "paypal_product_id": product_id, "paypal_plan_id": plan_id,
+                "amount": float(amount), "currency": "USD", "interval_unit": "MONTH",
+                "interval_count": 1, "active": True,
+            }, on_conflict="tier").execute()
+            result[tier] = (saved.data or [{
+                "tier": tier, "paypal_product_id": product_id, "paypal_plan_id": plan_id,
+                "amount": float(amount), "currency": "USD",
+            }])[0]
+        return result
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("PayPal subscription product/plan provisioning failed.")
+        raise HTTPException(status_code=503, detail="Monthly billing plans could not be provisioned. No subscription was created.")
+
+@app.get("/api/v1/payments/paypal/subscription-plans")
+async def get_paypal_subscription_plans():
+    """Public plan catalogue; IDs are not secrets, but prices are sourced from server configuration."""
+    return {
+        "currency": "USD",
+        "billing_interval": "month",
+        "plans": [
+            {"tier": tier, "name": plan["label"], "amount": plan["amount"],
+             "jobs_per_month": plan["monthly_jobs"], "max_rows": plan["max_rows"]}
+            for tier, plan in SUBSCRIPTION_TIERS.items()
+        ],
+    }
+
+@app.post("/api/v1/payments/paypal/subscriptions")
+async def create_paypal_subscription(request: Request, payload: Dict[str, Any]):
+    user = await get_authenticated_user(request)
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    tier = str(payload.get("tier", ""))
+    if tier not in SUBSCRIPTION_TIERS:
+        raise HTTPException(status_code=400, detail="Unknown monthly plan.")
+    profile = supabase.table("profiles").select("user_id,status").eq("user_id", user["user_id"]).limit(1).execute()
+    ledger = supabase.table("usage_ledger").select("profile_id").eq("profile_id", user["user_id"]).limit(1).execute()
+    if not profile.data or not ledger.data:
+        raise HTTPException(status_code=409, detail="Your account is not fully provisioned. Sign out and sign in again.")
+    if profile.data[0].get("status") == "past_due":
+        raise HTTPException(status_code=409, detail="Resolve the outstanding subscription payment before starting another plan.")
+    active = supabase.table("autoops_subscriptions").select("paypal_subscription_id,status").eq(
+        "user_id", user["user_id"]
+    ).in_("status", ["APPROVAL_PENDING", "APPROVED", "ACTIVE", "PAST_DUE", "SUSPENDED"]).limit(1).execute()
+    if active.data:
+        raise HTTPException(status_code=409, detail="An existing subscription is already linked to your account. View or cancel it in Billing & Plans.")
+    token = await _paypal_access_token()
+    await _ensure_paypal_subscription_webhook_events(token)
+    plans = await _ensure_paypal_subscription_plans(token)
+    billing_plan = plans.get(tier)
+    if not billing_plan or not billing_plan.get("paypal_plan_id"):
+        raise HTTPException(status_code=503, detail="The selected monthly plan is not ready.")
+    base_url = _public_app_url()
+    request_id = "ao-sub-" + uuid4().hex
+    body = {
+        "plan_id": billing_plan["paypal_plan_id"],
+        "custom_id": user["user_id"],
+        "subscriber": {"email_address": user.get("email")} if user.get("email") else {},
+        "application_context": {
+            "brand_name": "AutoOps Hub",
+            "locale": "en-US",
+            "user_action": "SUBSCRIBE_NOW",
+            "shipping_preference": "NO_SHIPPING",
+            "return_url": base_url + "/?subscription=success",
+            "cancel_url": base_url + "/?subscription=cancelled",
+        },
+    }
+    created = await _paypal_request("POST", "/v1/billing/subscriptions", token, json_body=body, request_id=request_id)
+    subscription_id = str(created.get("id") or "")
+    approval_url = next((item.get("href") for item in (created.get("links") or [])
+                         if item.get("rel") in {"approve", "payer-action"}), None)
+    if not subscription_id or not approval_url:
+        raise HTTPException(status_code=502, detail="PayPal did not return a valid subscription approval link.")
+    try:
+        supabase.table("autoops_subscriptions").insert({
+            "paypal_subscription_id": subscription_id,
+            "paypal_plan_id": billing_plan["paypal_plan_id"],
+            "user_id": user["user_id"],
+            "tier": tier,
+            "status": "APPROVAL_PENDING",
+        }).execute()
+    except Exception:
+        logger.exception("Could not persist new PayPal subscription; cancelling it to avoid an untracked renewal.")
+        try:
+            await _paypal_request("POST", "/v1/billing/subscriptions/" + quote(subscription_id, safe="") + "/cancel",
+                                  token, json_body={"reason": "AutoOps could not persist the subscription record."})
+        except Exception:
+            logger.exception("Orphan subscription cancellation could not be confirmed.")
+        raise HTTPException(status_code=503, detail="The subscription could not be safely recorded; the PayPal approval was cancelled.")
+    marketing = _marketing_fields(payload.get("marketing") or {})
+    _record_marketing_attribution(str(user["user_id"]), marketing)
+    _record_marketing_event(str(user["user_id"]), "subscription-checkout:" + subscription_id,
+                            "checkout_started", marketing, value=float(SUBSCRIPTION_TIERS[tier]["amount"]),
+                            metadata={"tier": tier, "billing_interval": "month"})
+    return {
+        "subscription_id": subscription_id, "approval_url": approval_url,
+        "tier": tier, "amount": SUBSCRIPTION_TIERS[tier]["amount"], "currency": "USD",
+        "billing_interval": "month", "status": created.get("status", "APPROVAL_PENDING"),
+    }
+
+@app.post("/api/v1/payments/paypal/subscriptions/confirm")
+async def confirm_paypal_subscription(request: Request, payload: Dict[str, Any]):
+    user = await get_authenticated_user(request)
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    subscription_id = str(payload.get("subscription_id", "")).strip()
+    if not subscription_id or len(subscription_id) > 128:
+        raise HTTPException(status_code=400, detail="A valid PayPal subscription ID is required.")
+    rows = supabase.table("autoops_subscriptions").select("*").eq(
+        "paypal_subscription_id", subscription_id
+    ).eq("user_id", user["user_id"]).limit(1).execute()
+    if not rows.data:
+        raise HTTPException(status_code=404, detail="This subscription is not linked to your account.")
+    token = await _paypal_access_token()
+    remote = await _paypal_request("GET", "/v1/billing/subscriptions/" + quote(subscription_id, safe=""), token)
+    saved = rows.data[0]
+    if remote.get("custom_id") != user["user_id"] or remote.get("plan_id") != saved["paypal_plan_id"]:
+        raise HTTPException(status_code=409, detail="PayPal subscription ownership or plan does not match.")
+    status_value = str(remote.get("status", "APPROVAL_PENDING"))
+    if status_value not in {"APPROVAL_PENDING", "APPROVED", "ACTIVE", "SUSPENDED", "CANCELLED", "EXPIRED"}:
+        raise HTTPException(status_code=409, detail="PayPal returned an unrecognized subscription status.")
+    billing_info = remote.get("billing_info") or {}
+    current_period_end = billing_info.get("next_billing_time")
+    supabase.table("autoops_subscriptions").update({
+        "status": status_value,
+        "payer_email": ((remote.get("subscriber") or {}).get("email_address")),
+        "current_period_end": current_period_end,
+        "last_event_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }).eq("paypal_subscription_id", subscription_id).execute()
+    return {
+        "success": True, "subscription_id": subscription_id, "status": status_value,
+        "next_billing_time": current_period_end, "tier": saved["tier"],
+        "message": "PayPal subscription status verified. Monthly job allowance is granted only after a verified recurring payment.",
+    }
+
+@app.get("/api/v1/payments/paypal/subscription")
+async def get_customer_paypal_subscription(request: Request):
+    user = await get_authenticated_user(request)
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    rows = supabase.table("autoops_subscriptions").select(
+        "paypal_subscription_id,tier,status,current_period_end,created_at,cancelled_at"
+    ).eq("user_id", user["user_id"]).order("created_at", desc=True).limit(1).execute()
+    if not rows.data:
+        return {"subscription": None}
+    row = rows.data[0]
+    return {
+        "subscription": {
+            "id": row["paypal_subscription_id"], "tier": row["tier"], "status": row["status"],
+            "next_billing_time": row.get("current_period_end"), "created_at": row.get("created_at"),
+            "cancelled_at": row.get("cancelled_at"),
+        }
+    }
+
+@app.post("/api/v1/payments/paypal/subscription/cancel")
+async def cancel_customer_paypal_subscription(request: Request):
+    user = await get_authenticated_user(request)
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    rows = supabase.table("autoops_subscriptions").select("*").eq(
+        "user_id", user["user_id"]
+    ).in_("status", ["APPROVAL_PENDING", "APPROVED", "ACTIVE", "PAST_DUE", "SUSPENDED"]).order(
+        "created_at", desc=True
+    ).limit(1).execute()
+    if not rows.data:
+        raise HTTPException(status_code=404, detail="No cancellable subscription was found.")
+    row = rows.data[0]
+    token = await _paypal_access_token()
+    await _paypal_request("POST", "/v1/billing/subscriptions/" + quote(row["paypal_subscription_id"], safe="") + "/cancel",
+                          token, json_body={"reason": "Customer requested cancellation from AutoOps Hub."})
+    now = datetime.now(timezone.utc).isoformat()
+    supabase.table("autoops_subscriptions").update({
+        "status": "CANCELLED", "cancelled_at": now, "last_event_at": now, "updated_at": now,
+    }).eq("paypal_subscription_id", row["paypal_subscription_id"]).execute()
+    supabase.table("profiles").update({"status": "canceled"}).eq("user_id", user["user_id"]).execute()
+    return {"success": True, "status": "CANCELLED", "message": "PayPal subscription cancellation was submitted and account processing access has been stopped."}
 
 @app.post("/api/v1/payments/paypal/order")
 async def create_paypal_order(request: Request, payload: Dict[str, Any]):
