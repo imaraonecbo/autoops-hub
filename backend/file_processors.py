@@ -176,6 +176,12 @@ def _money(value: str) -> tuple[str, bool]:
         # A three-digit trailing group is conventionally a thousands separator.
         tail = cleaned.rsplit(",", 1)[-1]
         cleaned = cleaned.replace(",", "") if len(tail) == 3 else cleaned.replace(",", ".")
+    elif "." in cleaned:
+        # A single dot with exactly three trailing digits is ambiguous (1.299 may
+        # mean 1.299 or 1,299). Preserve it for manual review instead of guessing.
+        tail = cleaned.rsplit(".", 1)[-1]
+        if len(tail) == 3:
+            return value.strip(), False
     try:
         amount = Decimal(cleaned)
         if not amount.is_finite():
