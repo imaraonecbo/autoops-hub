@@ -40,13 +40,22 @@ Limitations to disclose: file-only processing; no direct write-back to Shopify/W
 Replace credit-pack positioning with monthly subscriptions only after subscription lifecycle code and PayPal plan IDs are configured and tested.
 
 Suggested validation prices (not yet live):
-- Starter: $19/month — 30 jobs, 2,500 rows/file, CSV cleanup and private report history.
-- Team: $49/month — 150 jobs, 25,000 rows/file, XLSX consolidation, JSON formatting and log parsing.
-- Operations: $99/month — 500 jobs, 250,000 rows/file, catalog/order/identity operations and priority processing limits.
+- Starter: $9/month — 30 jobs, 2,500 rows/file, CSV cleanup and private report history.
+- Team: $19/month — 150 jobs, 25,000 rows/file, XLSX consolidation, JSON formatting and log parsing.
+- Operations: $49/month — 500 jobs, 250,000 rows/file, catalog/order/identity operations and priority processing limits.
 
-These are hypotheses for a 30-day price test, not proven market prices. Do not sell unlimited processing. Enforce per-plan job, row, file-size and fair-use limits server-side. Do not advertise monthly billing until PayPal subscription create, activation, renewal, failed-payment, cancellation, suspension, expiry, refund/dispute and idempotent webhook handling are tested.
+These are lower-entry validation hypotheses, not proven market prices or active checkout offers. A public Shopify Community offer describes $15/month for recurring supplier CSV preparation, and another offers a $39 fixed-scope cleanup pilot. AutoOps currently lacks Shopify template mapping and variant grouping, so it should not charge above more complete competitors until it adds and validates those capabilities. Sources: https://community.shopify.com/t/rowmoss-turn-a-supplier-csv-into-shopify-draft-products-first-3-files-free/713063 and https://community.shopify.com/t/messy-supplier-csvs-before-import-free-checker-fixed-scope-cleanup-duplicate-skus-blank-variants/718381. Do not sell unlimited processing. Enforce per-plan job, row, file-size and fair-use limits server-side. Do not advertise monthly billing until PayPal subscription create, activation, renewal, failed-payment, cancellation, suspension, expiry, refund/dispute and idempotent webhook handling are tested.
 
 A free evaluation should be bounded (e.g. two small jobs) and must not require a payment method. Do not collect card details directly. PayPal hosts payment approval.
+
+## Live demand signals to investigate
+
+These are public conversations, not confirmed buyers or endorsements:
+- A Shopify Community operator described recurring supplier price/stock files, inconsistent SKUs, variant issues and repeated cleanup: https://community.shopify.com/t/whats-the-messiest-supplier-file-youve-ever-had-to-import/714937
+- A Reddit thread asks how store owners handle messy supplier spreadsheets and repeated monthly preparation: https://www.reddit.com/r/shopify/comments/1y0cm2y/whats_your_actual_workflow_for_turning_messy/
+- A Shopify Community offer describes a $39 fixed-scope cleanup pilot, suggesting a paid service alternative in this category: https://community.shopify.com/t/messy-supplier-csvs-before-import-free-checker-fixed-scope-cleanup-duplicate-skus-blank-variants/718381
+
+The strongest gap to validate is not generic CSV cleaning. It is preserving SKU/variant integrity, producing a clear exception report, and safely preparing repeat supplier price/stock updates. Current AutoOps does not yet group variants or generate a Shopify-native update template, so the product page must disclose that limitation.
 
 ## Acquisition: online-only, zero-ad-spend validation
 
