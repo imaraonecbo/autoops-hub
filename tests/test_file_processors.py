@@ -80,7 +80,7 @@ class MultiFormatProcessorTests(unittest.TestCase):
         self.assertEqual(rows[3][sku_idx], "B-2")
 
     def test_catalog_parses_european_decimal_and_preserves_conflicting_sku_rows(self):
-        content = "sku,name,price,stock\\n00412,Widget,1.299,00,4\\n".replace("1.299,00", '"1.299,00"').encode()
+        content = "sku,name,price,stock\n00412,Widget,1.299,00,4\n".replace("1.299,00", '"1.299,00"').encode()
         result = fp.process_data_file("catalog.csv", content, "tier_3_129", "catalog_normalize")
         rows = list(__import__("csv").reader(io.StringIO(result["formatted_result"])))
         self.assertEqual(rows[1][0], "00412")
@@ -88,7 +88,7 @@ class MultiFormatProcessorTests(unittest.TestCase):
         self.assertEqual(result["summary"]["duplicate_skus_detected"], 0)
 
     def test_free_tier_can_preflight_small_catalog_sample(self):
-        content = b"sku,name,price,stock\\n00412,Widget,1.299,00,4\\n"
+        content = b"sku,name,price,stock\n00412,Widget,1.299,00,4\n"
         content = content.replace(b"1.299,00", b'"1.299,00"')
         result = fp.process_data_file("catalog.csv", content, "free", "catalog_normalize")
         rows = list(__import__("csv").reader(io.StringIO(result["formatted_result"])))
@@ -97,7 +97,7 @@ class MultiFormatProcessorTests(unittest.TestCase):
         self.assertEqual(result["summary"]["rows_output"], 1)
 
     def test_ambiguous_single_separator_price_is_flagged_not_guessed(self):
-        content = b"sku,name,price,stock\\nA-1,Widget,1.299,4\\n"
+        content = b"sku,name,price,stock\nA-1,Widget,1.299,4\n"
         result = fp.process_data_file("catalog.csv", content, "free", "catalog_normalize")
         rows = list(__import__("csv").reader(io.StringIO(result["formatted_result"])))
         price_idx = rows[0].index("price")
