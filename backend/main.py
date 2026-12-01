@@ -474,6 +474,147 @@ async def verify_paypal_signature(request: Request, event: Dict[str, Any]) -> No
         raise HTTPException(status_code=401, detail="PayPal webhook signature verification failed.")
 
 
+
+async def _handle_paypal_subscription_event(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply verified recurring billing events; a subscription approval alone never grants job credits."""
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Subscription database is unavailable.")
+    event_type = str(event.get("event_type", ""))
+    resource = event.get("resource") or {}
+    token = await _paypal_access_token()
+
+    if event_type == "PAYMENT.SALE.COMPLETED":
+        subscription_id = str(resource.get("billing_agreement_id") or resource.get("subscription_id") or "")
+        sale_id = str(resource.get("id") or "")
+        if not subscription_id or not sale_id:
+            raise HTTPException(status_code=400, detail="Recurring sale event is missing its subscription or sale ID.")
+        rows = supabase.table("autoops_subscriptions").select("*").eq(
+            "paypal_subscription_id", subscription_id
+        ).limit(1).execute()
+        if not rows.data:
+            raise HTTPException(status_code=503, detail="Subscription record is not yet available; PayPal should retry this event.")
+        saved = rows.data[0]
+        tier = str(saved.get("tier"))
+        plan = SUBSCRIPTION_TIERS.get(tier)
+        if not plan:
+            raise HTTPException(status_code=409, detail="Stored subscription tier is not supported.")
+        remote = await _paypal_request(
+            "GET", "/v1/billing/subscriptions/" + quote(subscription_id, safe=""), token
+        )
+        if remote.get("custom_id") != saved.get("user_id") or remote.get("plan_id") != saved.get("paypal_plan_id"):
+            raise HTTPException(status_code=409, detail="Recurring payment does not match its registered customer and plan.")
+        if remote.get("status") != "ACTIVE":
+            raise HTTPException(status_code=409, detail="PayPal subscription is not active; recurring credits were not granted.")
+        amount = resource.get("amount") or {}
+        amount_value = amount.get("total") or amount.get("value")
+        currency = amount.get("currency") or amount.get("currency_code")
+        try:
+            amount_value = round(float(amount_value), 2)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Recurring sale amount is invalid.")
+        if currency != "USD" or amount_value != round(float(plan["amount"]), 2):
+            raise HTTPException(status_code=409, detail="Recurring payment amount or currency does not match the registered monthly plan.")
+        paid_at_raw = resource.get("create_time") or event.get("create_time")
+        paid_at = None
+        if paid_at_raw:
+            try:
+                paid_at = datetime.fromisoformat(str(paid_at_raw).replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+            except ValueError:
+                paid_at = None
+        now = datetime.now(timezone.utc).isoformat()
+        # The server verifies customer/plan/payment with PayPal immediately before the atomic, idempotent grant.
+        supabase.table("autoops_subscriptions").update({
+            "status": "ACTIVE",
+            "current_period_end": (remote.get("billing_info") or {}).get("next_billing_time"),
+            "last_event_at": now,
+            "updated_at": now,
+        }).eq("paypal_subscription_id", subscription_id).execute()
+        applied = supabase.rpc("apply_autoops_subscription_payment", {
+            "p_paypal_subscription_id": subscription_id,
+            "p_paypal_sale_id": sale_id,
+            "p_amount": amount_value,
+            "p_currency": currency,
+            "p_paid_at": paid_at,
+        }).execute()
+        data = applied.data if isinstance(applied.data, dict) else {}
+        if not data.get("success"):
+            raise HTTPException(status_code=503, detail="Verified recurring sale was not acknowledged by the billing ledger.")
+        _record_marketing_event(
+            str(saved["user_id"]), "subscription-payment:" + sale_id, "purchase_completed",
+            value=amount_value, metadata={"tier": tier, "sale_id": sale_id, "subscription_id": subscription_id,
+                                          "billing_interval": "month"},
+        )
+        return {"event": event_type, "sale_id": sale_id, "subscription_id": subscription_id,
+                "tier": tier, "duplicate": bool(data.get("duplicate")), "credits_granted": not bool(data.get("duplicate"))}
+
+    if event_type in {"PAYMENT.SALE.REFUNDED", "PAYMENT.SALE.REVERSED"}:
+        sale_id = str(resource.get("id") or "")
+        if not sale_id:
+            raise HTTPException(status_code=400, detail="Refund/reversal event is missing its sale ID.")
+        status_value = "REFUNDED" if event_type.endswith("REFUNDED") else "REVERSED"
+        payment_rows = supabase.table("autoops_subscription_payments").select(
+            "paypal_subscription_id,user_id"
+        ).eq("paypal_sale_id", sale_id).limit(1).execute()
+        if not payment_rows.data:
+            # The event may refer to a historical one-time purchase; acknowledge without touching subscription access.
+            return {"event": event_type, "sale_id": sale_id, "matched": False}
+        payment = payment_rows.data[0]
+        supabase.table("autoops_subscription_payments").update({"status": status_value}).eq(
+            "paypal_sale_id", sale_id
+        ).execute()
+        supabase.table("profiles").update({"status": "past_due"}).eq("user_id", payment["user_id"]).execute()
+        supabase.table("autoops_subscriptions").update({
+            "status": "PAST_DUE", "last_event_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }).eq("paypal_subscription_id", payment["paypal_subscription_id"]).execute()
+        return {"event": event_type, "sale_id": sale_id, "matched": True, "access_status": "past_due"}
+
+    subscription_id = str(resource.get("id") or "")
+    if not subscription_id:
+        raise HTTPException(status_code=400, detail="PayPal subscription event is missing its subscription ID.")
+    rows = supabase.table("autoops_subscriptions").select("*").eq(
+        "paypal_subscription_id", subscription_id
+    ).limit(1).execute()
+    if not rows.data:
+        raise HTTPException(status_code=503, detail="Subscription record is not yet available; PayPal should retry this event.")
+    saved = rows.data[0]
+    status_map = {
+        "BILLING.SUBSCRIPTION.CREATED": "APPROVAL_PENDING",
+        "BILLING.SUBSCRIPTION.ACTIVATED": "ACTIVE",
+        "BILLING.SUBSCRIPTION.UPDATED": str(resource.get("status") or saved.get("status") or "ACTIVE"),
+        "BILLING.SUBSCRIPTION.CANCELLED": "CANCELLED",
+        "BILLING.SUBSCRIPTION.SUSPENDED": "SUSPENDED",
+        "BILLING.SUBSCRIPTION.EXPIRED": "EXPIRED",
+        "BILLING.SUBSCRIPTION.PAYMENT.FAILED": "PAST_DUE",
+    }
+    status_value = status_map.get(event_type)
+    if status_value not in {"APPROVAL_PENDING", "APPROVED", "ACTIVE", "PAST_DUE", "SUSPENDED", "CANCELLED", "EXPIRED"}:
+        raise HTTPException(status_code=400, detail="Unsupported PayPal subscription status event.")
+    billing_info = resource.get("billing_info") or {}
+    now = datetime.now(timezone.utc).isoformat()
+    update = {
+        "status": status_value,
+        "current_period_end": billing_info.get("next_billing_time") or saved.get("current_period_end"),
+        "last_event_at": now,
+        "updated_at": now,
+    }
+    if status_value in {"CANCELLED", "EXPIRED"}:
+        update["cancelled_at"] = now
+    supabase.table("autoops_subscriptions").update(update).eq(
+        "paypal_subscription_id", subscription_id
+    ).execute()
+    profile_status = None
+    if status_value in {"ACTIVE", "APPROVED"}:
+        profile_status = "active"
+    elif status_value in {"PAST_DUE", "SUSPENDED"}:
+        profile_status = "past_due"
+    elif status_value in {"CANCELLED", "EXPIRED"}:
+        profile_status = "canceled"
+    if profile_status:
+        supabase.table("profiles").update({"status": profile_status}).eq("user_id", saved["user_id"]).execute()
+    return {"event": event_type, "subscription_id": subscription_id, "status": status_value,
+            "access_status": profile_status or "unchanged"}
+
 @app.post("/api/v1/payments/paypal-webhook", response_model=WebhookResponse)
 async def paypal_webhook(request: Request):
     """Accept only verified PayPal captures that match a server-created order."""
@@ -488,6 +629,9 @@ async def paypal_webhook(request: Request):
 
     await verify_paypal_signature(request, data)
     event_type = data.get("event_type")
+    if event_type in set(SUBSCRIPTION_WEBHOOK_EVENTS):
+        details = await _handle_paypal_subscription_event(data)
+        return WebhookResponse(success=True, message="Verified PayPal subscription event processed.", details=details)
     if event_type != "PAYMENT.CAPTURE.COMPLETED":
         return WebhookResponse(success=True, message="Verified PayPal event acknowledged; no account change was required.",
                                details={"received_event_type": event_type})
