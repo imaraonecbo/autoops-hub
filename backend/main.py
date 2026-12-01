@@ -1147,15 +1147,24 @@ async def customer_portal():
 <section class="card"><div class="section-title" style="margin:0 0 13px"><div><h3>Report history</h3><p>Only reports belonging to your account are shown.</p></div><button class="btn secondary small" id="refreshBtn">↻ Refresh</button></div><div id="reportList" class="report-empty">Sign in to load your private report history.</div><div id="reportResult"></div></section></div>
 </section>
 <section class="view" id="view-billing" data-page="billing">
-<div class="page-head"><div><div class="eyebrow">Access &amp; billing</div><h1>Plans built around real work.</h1><p>Every plan includes the core CSV cleanup workflow. Higher tiers increase the permitted file size and add distinct cleanup and data-quality capabilities.</p></div></div>
-<div class="plan-note"><strong>One-time payment notice:</strong> Each plan is a single purchase, not a recurring subscription. Job credits are granted only after the server verifies a completed PayPal capture and records the transaction against the signed-in customer.</div>
+<div class="page-head"><div><div class="eyebrow">Monthly access</div><h1>Choose your operating capacity.</h1><p>Monthly subscriptions for teams that repeatedly clean and validate operational files. Your subscription is linked to your signed-in account and renews until cancelled.</p></div></div>
+<div class="plan-note"><strong>Monthly billing:</strong> PayPal manages the recurring payment approval and renewal. Job credits are added only after AutoOps verifies a completed monthly payment through PayPal's signed webhook. No free trial or automatic charge is started without your approval.</div>
 <div class="grid pricing">
-<article class="price-card" data-price-tier="tier_1_51"><div class="plan-label">BASIC · ESSENTIAL CLEANUP</div><div class="price">$79</div><div class="once">USD · one-time payment</div><p class="feature-note">For dependable, everyday CSV preparation.</p><ul><li>Standardize CSV headers and trim cell whitespace</li><li>Up to 2,500 data rows per file</li><li>30 jobs included per purchase</li><li>Private saved reports and cleaned CSV output</li><li>Historical report retrieval</li></ul><button class="btn plan-select" data-tier="tier_1_51">Select Basic</button></article>
-<article class="price-card featured" data-price-tier="tier_2_83"><div class="plan-label">SCALE · TECHNICAL OPERATIONS</div><div class="price">$149</div><div class="once">USD · one-time payment</div><p class="feature-note">For teams working with spreadsheets, JSON payloads and operational logs.</p><ul><li><b>Everything in Basic, plus:</b></li><li>Multi-sheet Excel (.xlsx) cleaning and consolidation</li><li>JSON payload formatting and error-field scan</li><li>Filter JSON event arrays to error/exception records</li><li>Server log parsing and structured stack-trace summaries</li><li>Blank-row removal, exact deduplication and missing-value counts</li><li>Up to 25,000 rows or entries per file</li><li>300 jobs included per purchase</li></ul><button class="btn plan-select" data-tier="tier_2_83">Select Scale</button></article>
-<article class="price-card" data-price-tier="tier_3_129"><div class="plan-label">ULTIMATE · MERCHANT &amp; ENTERPRISE</div><div class="price">$299</div><div class="once">USD · one-time payment</div><p class="feature-note">For high-volume catalogs, order exports, and data-quality review.</p><ul><li><b>Everything in Scale, plus:</b></li><li>Catalog SKU, price and inventory standardization for sync-ready exports (external store writes are not enabled)</li><li>Order price, currency, address and phone normalization</li><li>User export email validation and duplicate identity resolution</li><li>Deep type inference, anomaly detection and quality flags</li><li>Enterprise API route and retrievable historical reports</li><li>Up to 250,000 rows or entries per file</li><li>1,500 jobs included per purchase</li></ul><button class="btn plan-select" data-tier="tier_3_129">Select Ultimate</button></article>
+<article class="price-card" data-price-tier="tier_1_51"><div class="plan-label">STARTER · INDIVIDUAL</div><div class="price">$9</div><div class="once">USD · per month</div><p class="feature-note">For regular CSV preparation.</p><ul><li>30 processing jobs per billing month</li><li>Up to 2,500 data rows per file</li><li>CSV cleanup and supplier catalog preflight</li><li>Private saved reports and downloadable results</li></ul><button class="btn plan-select" data-tier="tier_1_51">Select Starter</button></article>
+<article class="price-card featured" data-price-tier="tier_2_83"><div class="plan-label">TEAM · OPERATIONS</div><div class="price">$19</div><div class="once">USD · per month</div><p class="feature-note">For teams handling multiple file types.</p><ul><li>150 processing jobs per billing month</li><li>Up to 25,000 rows or entries per file</li><li>CSV, Excel, JSON and server-log workflows</li><li>Blank-row removal, exact deduplication and quality summaries</li><li>Private report history</li></ul><button class="btn plan-select" data-tier="tier_2_83">Select Team</button></article>
+<article class="price-card" data-price-tier="tier_3_129"><div class="plan-label">OPERATIONS · HIGH VOLUME</div><div class="price">$49</div><div class="once">USD · per month</div><p class="feature-note">For higher-volume catalogue and order operations.</p><ul><li>500 processing jobs per billing month</li><li>Up to 250,000 rows or entries per file</li><li>All CSV, Excel, JSON and log workflows</li><li>Catalog, order and identity export processing</li><li>Priority capacity within published limits</li></ul><button class="btn plan-select" data-tier="tier_3_129">Select Operations</button></article>
 </div>
-<div class="workspace" style="margin-top:16px"><section class="card"><h3>Complete PayPal checkout</h3><p class="sub">Sign in to AutoOps Hub first. PayPal will securely ask you to approve the one-time payment before the order is completed.</p><div class="field"><label for="tier">SELECT PLAN</label><select id="tier"><option value="tier_1_51">Basic — $79 USD</option><option value="tier_2_83">Scale — $149 USD</option><option value="tier_3_129">Ultimate — $299 USD</option></select></div><div id="paypal-button-container" aria-label="Available PayPal payment methods"></div><p class="sub" id="paypalFundingNote" aria-live="polite">Loading payment options supported for your account and the customer’s location.</p><button class="btn block" id="checkoutBtn" style="display:none" disabled>Continue to PayPal →</button><div class="notice" id="billingNotice" role="status" aria-live="polite"></div></section>
-<section class="card"><h3>Billing clarity</h3><p class="sub">The current integration creates a one-time PayPal order. Automatic renewals, invoices, refunds, tax calculation, and a customer-facing payment management portal are not represented as available features yet.</p><div class="security-list"><div class="security-item"><span class="security-check">✓</span><span>Order is created by the server and associated with the signed-in account.</span></div><div class="security-item"><span class="security-check">✓</span><span>Capture amount and plan are checked before a tier upgrade is applied.</span></div><div class="security-item"><span class="security-check">!</span><span>Payment processing is confirmed by the server before credits are granted; if checkout is unavailable, try again later or contact support.</span></div></div></section></div>
+<div class="workspace" style="margin-top:16px">
+<section class="card"><h3>Start or manage your subscription</h3><p class="sub">Sign in, select a monthly plan and continue to PayPal to approve its recurring billing agreement.</p><div class="field"><label for="tier">SELECT MONTHLY PLAN</label><select id="tier"><option value="tier_1_51">Starter — $9/month</option><option value="tier_2_83">Team — $19/month</option><option value="tier_3_129">Operations — $49/month</option></select></div><button class="btn block" id="checkoutBtn" disabled>Subscribe with PayPal →</button><div class="notice" id="billingNotice" role="status" aria-live="polite"></div></section>
+<section class="card"><h3>Your subscription</h3><p class="sub" id="currentSubscriptionSummary">Sign in to view subscription status, next billing date and cancellation controls.</p><button class="btn secondary block" id="cancelSubscriptionBtn" style="display:none">Cancel subscription</button><div class="notice" id="subscriptionNotice" role="status" aria-live="polite"></div></section>
+</div>
+<section class="card" style="margin-top:16px"><h3>Billing and access rules</h3><div class="security-list">
+<div class="security-item"><span class="security-check">✓</span><span>PayPal handles recurring payment approval; AutoOps does not store card details.</span></div>
+<div class="security-item"><span class="security-check">✓</span><span>Only a verified completed PayPal sale grants a monthly job allowance.</span></div>
+<div class="security-item"><span class="security-check">✓</span><span>Duplicate webhook deliveries do not grant duplicate job allowances.</span></div>
+<div class="security-item"><span class="security-check">✓</span><span>You can cancel from this page. Failed, suspended or cancelled billing states stop new processing access.</span></div>
+<div class="security-item"><span class="security-check">!</span><span>File processing remains file-in/file-out. AutoOps does not directly publish changes to an external Shopify, WooCommerce or ERP account.</span></div>
+</div></section>
 </section>
 
 <section class="view" id="view-settings" data-page="settings">
@@ -1205,26 +1214,26 @@ async function configurePaymentMode(){
     const sideTitle=$('sideEnvTitle');
     if(sideTitle)sideTitle.textContent=paymentsEnabled?environmentLabel+' payment environment':environmentLabel+' checkout not enabled';
     const sideCopy=$('sideEnvCopy');
-    if(sideCopy)sideCopy.textContent=paymentsEnabled?'One-time PayPal checkout is enabled. Captures are verified server-side before credits are granted.':'Checkout stays disabled until PayPal and database configuration are verified.';
+    if(sideCopy)sideCopy.textContent=paymentsEnabled?'Monthly PayPal subscriptions are enabled. Monthly job credits follow verified recurring payments.':'Checkout stays disabled until PayPal and database configuration are verified.';
     const metric=$('paymentModeMetric');
     if(metric)metric.textContent=environmentLabel;
     const metricNote=$('paymentModeMetricNote');
-    if(metricNote)metricNote.textContent=paymentsEnabled?'One-time checkout enabled':'Checkout disabled pending verification';
+    if(metricNote)metricNote.textContent=paymentsEnabled?'Monthly subscriptions enabled':'Checkout disabled pending verification';
     const billingPill=$('billingEnvPill');
     if(billingPill)billingPill.innerHTML='<span class="dot"></span>'+environmentLabel+' checkout';
     const activeMode=$('activeCheckoutMode');
-    if(activeMode)activeMode.textContent='PayPal '+environmentLabel+' · one-time purchases'+(paymentsEnabled?' enabled':' disabled pending verification');
+    if(activeMode)activeMode.textContent='PayPal '+environmentLabel+' · monthly subscriptions'+(paymentsEnabled?' enabled':' disabled pending verification');
     const activeTag=$('activeCheckoutTag');
     if(activeTag)activeTag.textContent=paymentsEnabled?'Enabled':'Disabled';
     const button=$('checkoutBtn');
     if(button){
       button.disabled=!paymentsEnabled;
-      button.textContent=paymentsEnabled?'Continue to PayPal →':'Checkout temporarily unavailable';
+      button.textContent=paymentsEnabled?'Subscribe with PayPal →':'Checkout temporarily unavailable';
       button.title=paymentsEnabled?'Continue to PayPal if the payment choices below cannot load.':'Checkout is disabled until payment and database readiness are verified.';
-      button.style.display=paymentsEnabled?'none':'block';
+      button.style.display='block';
       if(paymentsEnabled)button.removeAttribute('aria-disabled');else button.setAttribute('aria-disabled','true');
     }
-    if(paymentsEnabled)await initializePayPalFundingButtons();
+    if(paymentsEnabled){const container=$('paypal-button-container');if(container)container.hidden=true;const fundingNote=$('paypalFundingNote');if(fundingNote)fundingNote.textContent='PayPal recurring billing approval opens in a secure PayPal page.';}
   }catch(e){
     paymentMode='unknown';
     paymentsEnabled=false;
@@ -1350,19 +1359,50 @@ async function authenticate(mode){const body=credentials();const data=await api(
 async function logout(){await api('/api/v1/auth/logout',{method:'POST'});setSignedOutUI();reportsCache=[];reportList.className='report-empty';reportList.textContent='Sign in to load your private report history.';reportResult.replaceChildren();notice(settingsAccountNotice,'You have signed out. Sign in again to access your private reports or checkout.','good')}
 async function checkout(){
   await configurePaymentMode();
-  if(!paymentsEnabled)throw new Error('Checkout is disabled because payment or database readiness has not been verified. Please try again after the service is configured.');
+  if(!paymentsEnabled)throw new Error('Monthly checkout is disabled until PayPal Live and database readiness are confirmed.');
   const signedIn=await loadAccount(true);
-  if(!signedIn){setNavView('settings');throw new Error('Please sign in to AutoOps Hub first. The order will be linked to the account that is signed in.')}
-  const data=await api('/api/v1/payments/paypal/order',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tier:$('tier').value})});
-  if(!data.approval_url)throw new Error('PayPal did not return an approval link. Check the configured credentials and try again.');
+  if(!signedIn){setNavView('settings');throw new Error('Please sign in before starting a subscription.');}
+  const data=await api('/api/v1/payments/paypal/subscriptions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tier:$('tier').value,marketing:marketingAttribution()})});
+  if(!data.approval_url)throw new Error('PayPal did not return a subscription approval URL.');
   let approval;
-  try{approval=new URL(data.approval_url)}catch(e){throw new Error('PayPal returned an invalid approval URL. No redirect was attempted.')}
-  const allowedHosts=['www.paypal.com','paypal.com'];
-  if(approval.protocol!=='https:'||!allowedHosts.includes(approval.hostname))throw new Error('PayPal returned an approval URL for the wrong payment environment. No redirect was attempted.');
-  notice(billingNotice,'Live PayPal order created. Redirecting to PayPal for approval.','good');
+  try{approval=new URL(data.approval_url)}catch(e){throw new Error('PayPal returned an invalid approval URL.');}
+  if(approval.protocol!=='https:'||!['www.paypal.com','paypal.com'].includes(approval.hostname))throw new Error('PayPal returned an unexpected approval host. No redirect was attempted.');
+  notice(billingNotice,'PayPal monthly subscription created. Redirecting for your approval. No job credits are issued until the first payment is verified.','good');
   window.location.assign(approval.href);
 }
-async function captureReturned(){const orderId=new URLSearchParams(window.location.search).get('token');if(!orderId)throw new Error('No PayPal order token was found. Start checkout and return here after approving the PayPal order.');const data=await api('/api/v1/payments/paypal/capture',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({order_id:orderId})});window.history.replaceState({},'',window.location.pathname+'#billing');notice(billingNotice,data.message||'Payment verification completed.','good');await loadAccount(true);await loadReports()}
+async function loadCurrentSubscription(){
+  const summary=$('currentSubscriptionSummary'),cancel=$('cancelSubscriptionBtn');
+  if(!summary||!currentUser){if(summary)summary.textContent='Sign in to view subscription status, next billing date and cancellation controls.';if(cancel)cancel.style.display='none';return;}
+  try{
+    const data=await api('/api/v1/payments/paypal/subscription');
+    const sub=data.subscription;
+    if(!sub){summary.textContent='No monthly subscription is currently linked to this account.';if(cancel)cancel.style.display='none';return;}
+    const tier=({'tier_1_51':'Starter','tier_2_83':'Team','tier_3_129':'Operations'})[sub.tier]||sub.tier;
+    const date=sub.next_billing_time?new Date(sub.next_billing_time).toLocaleString():'Not supplied by PayPal yet';
+    summary.textContent=tier+' · '+sub.status+' · Next billing: '+date;
+    if(cancel)cancel.style.display=['APPROVAL_PENDING','APPROVED','ACTIVE','PAST_DUE','SUSPENDED'].includes(sub.status)?'block':'none';
+  }catch(e){summary.textContent='Subscription status could not be loaded: '+e.message;if(cancel)cancel.style.display='none';}
+}
+async function cancelSubscription(){
+  if(!window.confirm('Cancel recurring billing for this AutoOps account?'))return;
+  const data=await api('/api/v1/payments/paypal/subscription/cancel',{method:'POST'});
+  notice(subscriptionNotice,data.message||'Cancellation submitted.','good');
+  await loadCurrentSubscription();
+}
+async function confirmSubscriptionReturned(){
+  const query=new URLSearchParams(window.location.search);
+  const subscriptionId=query.get('subscription_id')||query.get('ba_token');
+  if(subscriptionId){
+    const data=await api('/api/v1/payments/paypal/subscriptions/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subscription_id:subscriptionId})});
+    notice(billingNotice,data.message||'PayPal subscription approval verified.','good');
+  }else{
+    notice(billingNotice,'You returned from PayPal. The webhook will confirm activation and the first completed monthly payment before credits are issued.','good');
+  }
+  window.history.replaceState({},'',window.location.pathname+'#billing');
+  await loadAccount(true);
+  await loadCurrentSubscription();
+}
+async function captureReturned(){const orderId=new URLSearchParams(window.location.search).get('token');if(!orderId)throw new Error('No PayPal order token was found.');const data=await api('/api/v1/payments/paypal/capture',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({order_id:orderId})});window.history.replaceState({},'',window.location.pathname+'#billing');notice(billingNotice,data.message||'Historical one-time payment verification completed.','good');await loadAccount(true);await loadReports()}
 async function handleAuthCallback(){
  const hash=new URLSearchParams(window.location.hash.replace(/^#/,'')),query=new URLSearchParams(window.location.search);
  const accessToken=hash.get('access_token')||query.get('access_token');
@@ -1565,11 +1605,12 @@ $('updatePasswordBtn').addEventListener('click',()=>busy($('updatePasswordBtn'),
 
 $('logoutBtn').addEventListener('click',()=>busy($('logoutBtn'),logout));
 $('checkoutBtn').addEventListener('click',()=>busy($('checkoutBtn'),checkout));
+$('cancelSubscriptionBtn').addEventListener('click',()=>busy($('cancelSubscriptionBtn'),cancelSubscription));
 $('submitJobBtn').addEventListener('click',()=>busy($('submitJobBtn'),submitJob));
 $('csv').addEventListener('change',()=>{const file=$('csv').files&&$('csv').files[0];if(!file)return;lastRawPreviewFile=null;lastRawPreviewText=null;renderDiffInspector(file,null);prepareTerminal(file)});
 $('refreshBtn').addEventListener('click',()=>busy($('refreshBtn'),loadReports));
-document.querySelectorAll('.plan-select').forEach(button=>button.addEventListener('click',()=>{$('tier').value=button.dataset.tier;document.querySelectorAll('.price-card').forEach(card=>card.classList.toggle('selected-plan',card.dataset.priceTier===button.dataset.tier));document.querySelectorAll('.plan-select').forEach(b=>{b.textContent='Select '+({'tier_1_51':'Basic','tier_2_83':'Scale','tier_3_129':'Ultimate'})[b.dataset.tier];});button.textContent='Selected';notice(billingNotice,$('tier').selectedOptions[0].text+' selected. Continue to PayPal to create a one-time order.','good');$('checkoutBtn').scrollIntoView({behavior:'smooth',block:'center'})}));
-(async()=>{applyPreferences();setNavView((window.location.hash||'#overview').slice(1));try{await configurePaymentMode();if(await handleAuthCallback())return;const query=new URLSearchParams(window.location.search);if(query.get('payment')==='success'&&query.get('token')){setNavView('billing');await captureReturned();return}if(query.get('payment')==='cancelled'){setNavView('billing');notice(billingNotice,'PayPal checkout was cancelled. No payment was captured. You can choose a plan and try again.','error');window.history.replaceState({},'',window.location.pathname+'#billing')}const signed=await loadAccount(true);if(signed)await loadReports();else await loadReports()}catch(e){notice(accountNotice,e.message,'error')}})();
+document.querySelectorAll('.plan-select').forEach(button=>button.addEventListener('click',()=>{$('tier').value=button.dataset.tier;document.querySelectorAll('.price-card').forEach(card=>card.classList.toggle('selected-plan',card.dataset.priceTier===button.dataset.tier));document.querySelectorAll('.plan-select').forEach(b=>{b.textContent='Select '+({'tier_1_51':'Starter','tier_2_83':'Team','tier_3_129':'Operations'})[b.dataset.tier];});button.textContent='Selected';notice(billingNotice,$('tier').selectedOptions[0].text+' selected. Continue to PayPal to approve monthly billing.','good');$('checkoutBtn').scrollIntoView({behavior:'smooth',block:'center'})}));
+(async()=>{applyPreferences();setNavView((window.location.hash||'#overview').slice(1));try{await configurePaymentMode();if(await handleAuthCallback())return;const query=new URLSearchParams(window.location.search);if(query.get('subscription')==='success'){setNavView('billing');await confirmSubscriptionReturned();return}if(query.get('subscription')==='cancelled'){setNavView('billing');notice(billingNotice,'PayPal subscription approval was cancelled. No recurring agreement was activated.','error');window.history.replaceState({},'',window.location.pathname+'#billing')}if(query.get('payment')==='success'&&query.get('token')){setNavView('billing');await captureReturned();return}if(query.get('payment')==='cancelled'){setNavView('billing');notice(billingNotice,'PayPal checkout was cancelled. No payment was captured. You can choose a plan and try again.','error');window.history.replaceState({},'',window.location.pathname+'#billing')}const signed=await loadAccount(true);if(signed){await loadReports();await loadCurrentSubscription()}else await loadReports()}catch(e){notice(accountNotice,e.message,'error')}})();
 })();
 </script>
 </body>
