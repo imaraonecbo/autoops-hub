@@ -70,14 +70,14 @@ begin
    where paypal_subscription_id = p_paypal_subscription_id
    for update;
   if not found then raise exception 'Subscription is not registered to an AutoOps account'; end if;
-  if sub.status not in ('ACTIVE','APPROVED') then
+  if sub.status not in ('ACTIVE','APPROVED','PAST_DUE') then
     raise exception 'Subscription is not eligible for renewal entitlement';
   end if;
 
   expected_amount := case sub.tier
-    when 'tier_1_51' then 19.00
-    when 'tier_2_83' then 49.00
-    when 'tier_3_129' then 99.00
+    when 'tier_1_51' then 9.00
+    when 'tier_2_83' then 19.00
+    when 'tier_3_129' then 49.00
     else null end;
   credits := case sub.tier
     when 'tier_1_51' then 30
