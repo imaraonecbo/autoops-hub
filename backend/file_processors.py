@@ -185,7 +185,7 @@ def _money(value: str) -> tuple[str, bool]:
         return value.strip(), False
 
 def _normalize_catalog(headers: list[str], rows: list[list[str]], tier: str, sheet_counts: dict[str, int]) -> dict[str, Any]:
-    _require_tier(tier, 3, "Merchant catalog normalization")
+    # The free tier can validate small catalog samples (100 rows); paid tiers add capacity.
     headers, rows = _normalize_table_headers(headers, rows)
     for needed in ("product_sku", "product_name", "price", "inventory_quantity"):
         if needed not in headers:
