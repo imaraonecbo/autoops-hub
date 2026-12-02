@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from supabase import create_client, Client
 import httpx
-from uuid import UUID
+from uuid import UUID, uuid4
 from datetime import datetime, timezone
 
 # Initialize elite structured logging
@@ -474,6 +474,147 @@ async def verify_paypal_signature(request: Request, event: Dict[str, Any]) -> No
         raise HTTPException(status_code=401, detail="PayPal webhook signature verification failed.")
 
 
+
+async def _handle_paypal_subscription_event(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply verified recurring billing events; a subscription approval alone never grants job credits."""
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Subscription database is unavailable.")
+    event_type = str(event.get("event_type", ""))
+    resource = event.get("resource") or {}
+    token = await _paypal_access_token()
+
+    if event_type in {"PAYMENT.SALE.COMPLETED", "BILLING.SUBSCRIPTION.PAYMENT.SUCCEEDED"}:
+        subscription_id = str(resource.get("billing_agreement_id") or resource.get("subscription_id") or "")
+        sale_id = str(resource.get("id") or "")
+        if not subscription_id or not sale_id:
+            raise HTTPException(status_code=400, detail="Recurring sale event is missing its subscription or sale ID.")
+        rows = supabase.table("autoops_subscriptions").select("*").eq(
+            "paypal_subscription_id", subscription_id
+        ).limit(1).execute()
+        if not rows.data:
+            raise HTTPException(status_code=503, detail="Subscription record is not yet available; PayPal should retry this event.")
+        saved = rows.data[0]
+        tier = str(saved.get("tier"))
+        plan = SUBSCRIPTION_TIERS.get(tier)
+        if not plan:
+            raise HTTPException(status_code=409, detail="Stored subscription tier is not supported.")
+        remote = await _paypal_request(
+            "GET", "/v1/billing/subscriptions/" + quote(subscription_id, safe=""), token
+        )
+        if remote.get("custom_id") != saved.get("user_id") or remote.get("plan_id") != saved.get("paypal_plan_id"):
+            raise HTTPException(status_code=409, detail="Recurring payment does not match its registered customer and plan.")
+        if remote.get("status") != "ACTIVE":
+            raise HTTPException(status_code=409, detail="PayPal subscription is not active; recurring credits were not granted.")
+        amount = resource.get("amount") or {}
+        amount_value = amount.get("total") or amount.get("value")
+        currency = amount.get("currency") or amount.get("currency_code")
+        try:
+            amount_value = round(float(amount_value), 2)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Recurring sale amount is invalid.")
+        if currency != "USD" or amount_value != round(float(plan["amount"]), 2):
+            raise HTTPException(status_code=409, detail="Recurring payment amount or currency does not match the registered monthly plan.")
+        paid_at_raw = resource.get("create_time") or event.get("create_time")
+        paid_at = None
+        if paid_at_raw:
+            try:
+                paid_at = datetime.fromisoformat(str(paid_at_raw).replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+            except ValueError:
+                paid_at = None
+        now = datetime.now(timezone.utc).isoformat()
+        # The server verifies customer/plan/payment with PayPal immediately before the atomic, idempotent grant.
+        supabase.table("autoops_subscriptions").update({
+            "status": "ACTIVE",
+            "current_period_end": (remote.get("billing_info") or {}).get("next_billing_time"),
+            "last_event_at": now,
+            "updated_at": now,
+        }).eq("paypal_subscription_id", subscription_id).execute()
+        applied = supabase.rpc("apply_autoops_subscription_payment", {
+            "p_paypal_subscription_id": subscription_id,
+            "p_paypal_sale_id": sale_id,
+            "p_amount": amount_value,
+            "p_currency": currency,
+            "p_paid_at": paid_at,
+        }).execute()
+        data = applied.data if isinstance(applied.data, dict) else {}
+        if not data.get("success"):
+            raise HTTPException(status_code=503, detail="Verified recurring sale was not acknowledged by the billing ledger.")
+        _record_marketing_event(
+            str(saved["user_id"]), "subscription-payment:" + sale_id, "purchase_completed",
+            value=amount_value, metadata={"tier": tier, "sale_id": sale_id, "subscription_id": subscription_id,
+                                          "billing_interval": "month"},
+        )
+        return {"event": event_type, "sale_id": sale_id, "subscription_id": subscription_id,
+                "tier": tier, "duplicate": bool(data.get("duplicate")), "credits_granted": not bool(data.get("duplicate"))}
+
+    if event_type in {"PAYMENT.SALE.REFUNDED", "PAYMENT.SALE.REVERSED"}:
+        sale_id = str(resource.get("id") or "")
+        if not sale_id:
+            raise HTTPException(status_code=400, detail="Refund/reversal event is missing its sale ID.")
+        status_value = "REFUNDED" if event_type.endswith("REFUNDED") else "REVERSED"
+        payment_rows = supabase.table("autoops_subscription_payments").select(
+            "paypal_subscription_id,user_id"
+        ).eq("paypal_sale_id", sale_id).limit(1).execute()
+        if not payment_rows.data:
+            # The event may refer to a historical one-time purchase; acknowledge without touching subscription access.
+            return {"event": event_type, "sale_id": sale_id, "matched": False}
+        payment = payment_rows.data[0]
+        supabase.table("autoops_subscription_payments").update({"status": status_value}).eq(
+            "paypal_sale_id", sale_id
+        ).execute()
+        supabase.table("profiles").update({"status": "past_due"}).eq("user_id", payment["user_id"]).execute()
+        supabase.table("autoops_subscriptions").update({
+            "status": "PAST_DUE", "last_event_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }).eq("paypal_subscription_id", payment["paypal_subscription_id"]).execute()
+        return {"event": event_type, "sale_id": sale_id, "matched": True, "access_status": "past_due"}
+
+    subscription_id = str(resource.get("id") or "")
+    if not subscription_id:
+        raise HTTPException(status_code=400, detail="PayPal subscription event is missing its subscription ID.")
+    rows = supabase.table("autoops_subscriptions").select("*").eq(
+        "paypal_subscription_id", subscription_id
+    ).limit(1).execute()
+    if not rows.data:
+        raise HTTPException(status_code=503, detail="Subscription record is not yet available; PayPal should retry this event.")
+    saved = rows.data[0]
+    status_map = {
+        "BILLING.SUBSCRIPTION.CREATED": "APPROVAL_PENDING",
+        "BILLING.SUBSCRIPTION.ACTIVATED": "ACTIVE",
+        "BILLING.SUBSCRIPTION.UPDATED": str(resource.get("status") or saved.get("status") or "ACTIVE"),
+        "BILLING.SUBSCRIPTION.CANCELLED": "CANCELLED",
+        "BILLING.SUBSCRIPTION.SUSPENDED": "SUSPENDED",
+        "BILLING.SUBSCRIPTION.EXPIRED": "EXPIRED",
+        "BILLING.SUBSCRIPTION.PAYMENT.FAILED": "PAST_DUE",
+    }
+    status_value = status_map.get(event_type)
+    if status_value not in {"APPROVAL_PENDING", "APPROVED", "ACTIVE", "PAST_DUE", "SUSPENDED", "CANCELLED", "EXPIRED"}:
+        raise HTTPException(status_code=400, detail="Unsupported PayPal subscription status event.")
+    billing_info = resource.get("billing_info") or {}
+    now = datetime.now(timezone.utc).isoformat()
+    update = {
+        "status": status_value,
+        "current_period_end": billing_info.get("next_billing_time") or saved.get("current_period_end"),
+        "last_event_at": now,
+        "updated_at": now,
+    }
+    if status_value in {"CANCELLED", "EXPIRED"}:
+        update["cancelled_at"] = now
+    supabase.table("autoops_subscriptions").update(update).eq(
+        "paypal_subscription_id", subscription_id
+    ).execute()
+    profile_status = None
+    if status_value in {"ACTIVE", "APPROVED"}:
+        profile_status = "active"
+    elif status_value in {"PAST_DUE", "SUSPENDED"}:
+        profile_status = "past_due"
+    elif status_value in {"CANCELLED", "EXPIRED"}:
+        profile_status = "canceled"
+    if profile_status:
+        supabase.table("profiles").update({"status": profile_status}).eq("user_id", saved["user_id"]).execute()
+    return {"event": event_type, "subscription_id": subscription_id, "status": status_value,
+            "access_status": profile_status or "unchanged"}
+
 @app.post("/api/v1/payments/paypal-webhook", response_model=WebhookResponse)
 async def paypal_webhook(request: Request):
     """Accept only verified PayPal captures that match a server-created order."""
@@ -488,6 +629,9 @@ async def paypal_webhook(request: Request):
 
     await verify_paypal_signature(request, data)
     event_type = data.get("event_type")
+    if event_type in set(SUBSCRIPTION_WEBHOOK_EVENTS):
+        details = await _handle_paypal_subscription_event(data)
+        return WebhookResponse(success=True, message="Verified PayPal subscription event processed.", details=details)
     if event_type != "PAYMENT.CAPTURE.COMPLETED":
         return WebhookResponse(success=True, message="Verified PayPal event acknowledged; no account change was required.",
                                details={"received_event_type": event_type})
@@ -590,10 +734,17 @@ async def crypto_webhook(request: Request):
 # ----------------------------------------------------------------------------
 # Customer portal: sign-up, sign-in, PayPal checkout, job history and reports
 # ----------------------------------------------------------------------------
+# Legacy one-time credit-pack mapping is retained only for already-created historical orders.
 TIERS = {
     "tier_1_51": ("79.00", "Basic"),
     "tier_2_83": ("149.00", "Scale"),
     "tier_3_129": ("299.00", "Ultimate"),
+}
+# New customer checkout uses these monthly subscription plans.
+SUBSCRIPTION_TIERS = {
+    "tier_1_51": {"amount": "9.00", "label": "Starter", "monthly_jobs": 30, "max_rows": 2500},
+    "tier_2_83": {"amount": "19.00", "label": "Team", "monthly_jobs": 150, "max_rows": 25000},
+    "tier_3_129": {"amount": "49.00", "label": "Operations", "monthly_jobs": 500, "max_rows": 250000},
 }
 TIER_LIMITS = {
     "free": {"included_jobs": 2, "max_rows": 100, "label": "Free"},
@@ -978,7 +1129,7 @@ async def customer_portal():
 </section>
 <section class="view" id="view-jobs" data-page="jobs">
 <div class="page-head"><div><div class="eyebrow">Execution centre</div><h1>Jobs &amp; reports</h1><p>Submit CSVs, Excel workbooks, JSON payloads, server logs, merchant catalogs, order exports, or user identity exports according to your selected tier. Retrieve completed results from your account history.</p></div><span class="tag">Multi-format engine</span></div>
-<div class="workspace"><section class="card"><h3>Submit a new job</h3><p class="sub">Choose a supported file and workload. Basic supports CSV cleanup; Scale adds Excel, JSON and logs; Ultimate adds merchant, order and identity workloads.</p><div class="field"><label for="csv">INPUT FILE (.CSV, .XLSX, .XLS, .JSON, .LOG)</label><input id="csv" type="file" accept=".csv,.xlsx,.xls,.json,.log,text/csv,application/json,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"></div><div class="field"><label for="operation">PROCESSING WORKLOAD</label><select id="operation"><option value="auto">Auto-detect by file type</option><option value="csv_clean">CSV header and whitespace cleanup</option><option value="excel_consolidate">Excel workbook consolidation (.xlsx/.xls)</option><option value="json_clean">JSON payload formatting and anomaly scan</option><option value="json_filter_anomalies">Filter JSON event arrays to error/anomaly records (Scale+)</option><option value="log_analyze">Server log and stack-trace analysis</option><option value="catalog_normalize">Merchant product catalog normalization (Ultimate)</option><option value="order_normalize">E-commerce order export normalization (Ultimate)</option><option value="identity_sanitize">User export email and duplicate identity sanitization (Ultimate)</option></select></div><button class="btn block" id="submitJobBtn">Process file &amp; generate report →</button><div class="notice" id="jobNotice" role="status" aria-live="polite"></div>
+<div class="workspace"><section class="card"><h3>Submit a new job</h3><p class="sub">Start with a small free catalog preflight (up to 100 rows). Paid tiers increase capacity and unlock Excel, JSON, log, order and identity workflows. Review every quality flag before importing.</p><div class="field"><label for="csv">INPUT FILE (.CSV, .XLSX, .XLS, .JSON, .LOG)</label><input id="csv" type="file" accept=".csv,.xlsx,.xls,.json,.log,text/csv,application/json,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"></div><div class="field"><label for="operation">PROCESSING WORKLOAD</label><select id="operation"><option value="auto">Auto-detect by file type</option><option value="csv_clean">CSV header and whitespace cleanup</option><option value="excel_consolidate">Excel workbook consolidation (.xlsx/.xls)</option><option value="json_clean">JSON payload formatting and anomaly scan</option><option value="json_filter_anomalies">Filter JSON event arrays to error/anomaly records (Scale+)</option><option value="log_analyze">Server log and stack-trace analysis</option><option value="catalog_normalize">Supplier catalog preflight — free up to 100 rows; larger limits on paid tiers</option><option value="order_normalize">E-commerce order export normalization (Ultimate)</option><option value="identity_sanitize">User export email and duplicate identity sanitization (Ultimate)</option></select></div><button class="btn block" id="submitJobBtn">Process file &amp; generate report →</button><div class="notice" id="jobNotice" role="status" aria-live="polite"></div>
 <section class="terminal-wrap" aria-label="Client-observed execution trace">
 <div class="terminal-head"><div class="terminal-title"><span class="terminal-lights"><i></i><i></i><i></i></span><span>Execution terminal</span></div><span class="terminal-state" id="terminalState">Idle</span></div>
 <div class="execution-stepper"><div class="exec-step" id="stepUpload"><span class="step-number">1</span> Upload &amp; validate</div><div class="exec-step" id="stepProcess"><span class="step-number">2</span> Engine response</div><div class="exec-step" id="stepComplete"><span class="step-number">3</span> Result ready</div></div>
@@ -996,15 +1147,24 @@ async def customer_portal():
 <section class="card"><div class="section-title" style="margin:0 0 13px"><div><h3>Report history</h3><p>Only reports belonging to your account are shown.</p></div><button class="btn secondary small" id="refreshBtn">↻ Refresh</button></div><div id="reportList" class="report-empty">Sign in to load your private report history.</div><div id="reportResult"></div></section></div>
 </section>
 <section class="view" id="view-billing" data-page="billing">
-<div class="page-head"><div><div class="eyebrow">Access &amp; billing</div><h1>Plans built around real work.</h1><p>Every plan includes the core CSV cleanup workflow. Higher tiers increase the permitted file size and add distinct cleanup and data-quality capabilities.</p></div></div>
-<div class="plan-note"><strong>One-time payment notice:</strong> Each plan is a single purchase, not a recurring subscription. Job credits are granted only after the server verifies a completed PayPal capture and records the transaction against the signed-in customer.</div>
+<div class="page-head"><div><div class="eyebrow">Monthly access</div><h1>Choose your operating capacity.</h1><p>Monthly subscriptions for teams that repeatedly clean and validate operational files. Your subscription is linked to your signed-in account and renews until cancelled.</p></div></div>
+<div class="plan-note"><strong>Monthly billing:</strong> PayPal manages the recurring payment approval and renewal. Job credits are added only after AutoOps verifies a completed monthly payment through PayPal's signed webhook. No free trial or automatic charge is started without your approval.</div>
 <div class="grid pricing">
-<article class="price-card" data-price-tier="tier_1_51"><div class="plan-label">BASIC · ESSENTIAL CLEANUP</div><div class="price">$79</div><div class="once">USD · one-time payment</div><p class="feature-note">For dependable, everyday CSV preparation.</p><ul><li>Standardize CSV headers and trim cell whitespace</li><li>Up to 2,500 data rows per file</li><li>30 jobs included per purchase</li><li>Private saved reports and cleaned CSV output</li><li>Historical report retrieval</li></ul><button class="btn plan-select" data-tier="tier_1_51">Select Basic</button></article>
-<article class="price-card featured" data-price-tier="tier_2_83"><div class="plan-label">SCALE · TECHNICAL OPERATIONS</div><div class="price">$149</div><div class="once">USD · one-time payment</div><p class="feature-note">For teams working with spreadsheets, JSON payloads and operational logs.</p><ul><li><b>Everything in Basic, plus:</b></li><li>Multi-sheet Excel (.xlsx) cleaning and consolidation</li><li>JSON payload formatting and error-field scan</li><li>Filter JSON event arrays to error/exception records</li><li>Server log parsing and structured stack-trace summaries</li><li>Blank-row removal, exact deduplication and missing-value counts</li><li>Up to 25,000 rows or entries per file</li><li>300 jobs included per purchase</li></ul><button class="btn plan-select" data-tier="tier_2_83">Select Scale</button></article>
-<article class="price-card" data-price-tier="tier_3_129"><div class="plan-label">ULTIMATE · MERCHANT &amp; ENTERPRISE</div><div class="price">$299</div><div class="once">USD · one-time payment</div><p class="feature-note">For high-volume catalogs, order exports, and data-quality review.</p><ul><li><b>Everything in Scale, plus:</b></li><li>Catalog SKU, price and inventory standardization for sync-ready exports (external store writes are not enabled)</li><li>Order price, currency, address and phone normalization</li><li>User export email validation and duplicate identity resolution</li><li>Deep type inference, anomaly detection and quality flags</li><li>Enterprise API route and retrievable historical reports</li><li>Up to 250,000 rows or entries per file</li><li>1,500 jobs included per purchase</li></ul><button class="btn plan-select" data-tier="tier_3_129">Select Ultimate</button></article>
+<article class="price-card" data-price-tier="tier_1_51"><div class="plan-label">STARTER · INDIVIDUAL</div><div class="price">$9</div><div class="once">USD · per month</div><p class="feature-note">For regular CSV preparation.</p><ul><li>30 processing jobs per billing month</li><li>Up to 2,500 data rows per file</li><li>CSV cleanup and supplier catalog preflight</li><li>Private saved reports and downloadable results</li></ul><button class="btn plan-select" data-tier="tier_1_51">Select Starter</button></article>
+<article class="price-card featured" data-price-tier="tier_2_83"><div class="plan-label">TEAM · OPERATIONS</div><div class="price">$19</div><div class="once">USD · per month</div><p class="feature-note">For teams handling multiple file types.</p><ul><li>150 processing jobs per billing month</li><li>Up to 25,000 rows or entries per file</li><li>CSV, Excel, JSON and server-log workflows</li><li>Blank-row removal, exact deduplication and quality summaries</li><li>Private report history</li></ul><button class="btn plan-select" data-tier="tier_2_83">Select Team</button></article>
+<article class="price-card" data-price-tier="tier_3_129"><div class="plan-label">OPERATIONS · HIGH VOLUME</div><div class="price">$49</div><div class="once">USD · per month</div><p class="feature-note">For higher-volume catalogue and order operations.</p><ul><li>500 processing jobs per billing month</li><li>Up to 250,000 rows or entries per file</li><li>All CSV, Excel, JSON and log workflows</li><li>Catalog, order and identity export processing</li><li>Priority capacity within published limits</li></ul><button class="btn plan-select" data-tier="tier_3_129">Select Operations</button></article>
 </div>
-<div class="workspace" style="margin-top:16px"><section class="card"><h3>Complete PayPal checkout</h3><p class="sub">Sign in to AutoOps Hub first. PayPal will securely ask you to approve the one-time payment before the order is completed.</p><div class="field"><label for="tier">SELECT PLAN</label><select id="tier"><option value="tier_1_51">Basic — $79 USD</option><option value="tier_2_83">Scale — $149 USD</option><option value="tier_3_129">Ultimate — $299 USD</option></select></div><div id="paypal-button-container" aria-label="Available PayPal payment methods"></div><p class="sub" id="paypalFundingNote" aria-live="polite">Loading payment options supported for your account and the customer’s location.</p><button class="btn block" id="checkoutBtn" style="display:none" disabled>Continue to PayPal →</button><div class="notice" id="billingNotice" role="status" aria-live="polite"></div></section>
-<section class="card"><h3>Billing clarity</h3><p class="sub">The current integration creates a one-time PayPal order. Automatic renewals, invoices, refunds, tax calculation, and a customer-facing payment management portal are not represented as available features yet.</p><div class="security-list"><div class="security-item"><span class="security-check">✓</span><span>Order is created by the server and associated with the signed-in account.</span></div><div class="security-item"><span class="security-check">✓</span><span>Capture amount and plan are checked before a tier upgrade is applied.</span></div><div class="security-item"><span class="security-check">!</span><span>Payment processing is confirmed by the server before credits are granted; if checkout is unavailable, try again later or contact support.</span></div></div></section></div>
+<div class="workspace" style="margin-top:16px">
+<section class="card"><h3>Start or manage your subscription</h3><p class="sub">Sign in, select a monthly plan and continue to PayPal to approve its recurring billing agreement.</p><div class="field"><label for="tier">SELECT MONTHLY PLAN</label><select id="tier"><option value="tier_1_51">Starter — $9/month</option><option value="tier_2_83">Team — $19/month</option><option value="tier_3_129">Operations — $49/month</option></select></div><button class="btn block" id="checkoutBtn" disabled>Subscribe with PayPal →</button><div class="notice" id="billingNotice" role="status" aria-live="polite"></div><div id="paypal-button-container" hidden aria-hidden="true"></div><p id="paypalFundingNote" hidden aria-hidden="true">Legacy one-time payment fallback is disabled for new subscriptions.</p></section>
+<section class="card"><h3>Your subscription</h3><p class="sub" id="currentSubscriptionSummary">Sign in to view subscription status, next billing date and cancellation controls.</p><button class="btn secondary block" id="cancelSubscriptionBtn" style="display:none">Cancel subscription</button><div class="notice" id="subscriptionNotice" role="status" aria-live="polite"></div></section>
+</div>
+<section class="card" style="margin-top:16px"><h3>Billing and access rules</h3><div class="security-list">
+<div class="security-item"><span class="security-check">✓</span><span>PayPal handles recurring payment approval; AutoOps does not store card details.</span></div>
+<div class="security-item"><span class="security-check">✓</span><span>Only a verified completed PayPal sale grants a monthly job allowance.</span></div>
+<div class="security-item"><span class="security-check">✓</span><span>Duplicate webhook deliveries do not grant duplicate job allowances.</span></div>
+<div class="security-item"><span class="security-check">✓</span><span>You can cancel from this page. Failed, suspended or cancelled billing states stop new processing access.</span></div>
+<div class="security-item"><span class="security-check">!</span><span>File processing remains file-in/file-out. AutoOps does not directly publish changes to an external Shopify, WooCommerce or ERP account.</span></div>
+</div></section>
 </section>
 
 <section class="view" id="view-settings" data-page="settings">
@@ -1054,26 +1214,26 @@ async function configurePaymentMode(){
     const sideTitle=$('sideEnvTitle');
     if(sideTitle)sideTitle.textContent=paymentsEnabled?environmentLabel+' payment environment':environmentLabel+' checkout not enabled';
     const sideCopy=$('sideEnvCopy');
-    if(sideCopy)sideCopy.textContent=paymentsEnabled?'One-time PayPal checkout is enabled. Captures are verified server-side before credits are granted.':'Checkout stays disabled until PayPal and database configuration are verified.';
+    if(sideCopy)sideCopy.textContent=paymentsEnabled?'Monthly PayPal subscriptions are enabled. Monthly job credits follow verified recurring payments.':'Checkout stays disabled until PayPal and database configuration are verified.';
     const metric=$('paymentModeMetric');
     if(metric)metric.textContent=environmentLabel;
     const metricNote=$('paymentModeMetricNote');
-    if(metricNote)metricNote.textContent=paymentsEnabled?'One-time checkout enabled':'Checkout disabled pending verification';
+    if(metricNote)metricNote.textContent=paymentsEnabled?'Monthly subscriptions enabled':'Checkout disabled pending verification';
     const billingPill=$('billingEnvPill');
     if(billingPill)billingPill.innerHTML='<span class="dot"></span>'+environmentLabel+' checkout';
     const activeMode=$('activeCheckoutMode');
-    if(activeMode)activeMode.textContent='PayPal '+environmentLabel+' · one-time purchases'+(paymentsEnabled?' enabled':' disabled pending verification');
+    if(activeMode)activeMode.textContent='PayPal '+environmentLabel+' · monthly subscriptions'+(paymentsEnabled?' enabled':' disabled pending verification');
     const activeTag=$('activeCheckoutTag');
     if(activeTag)activeTag.textContent=paymentsEnabled?'Enabled':'Disabled';
     const button=$('checkoutBtn');
     if(button){
       button.disabled=!paymentsEnabled;
-      button.textContent=paymentsEnabled?'Continue to PayPal →':'Checkout temporarily unavailable';
+      button.textContent=paymentsEnabled?'Subscribe with PayPal →':'Checkout temporarily unavailable';
       button.title=paymentsEnabled?'Continue to PayPal if the payment choices below cannot load.':'Checkout is disabled until payment and database readiness are verified.';
-      button.style.display=paymentsEnabled?'none':'block';
+      button.style.display='block';
       if(paymentsEnabled)button.removeAttribute('aria-disabled');else button.setAttribute('aria-disabled','true');
     }
-    if(paymentsEnabled)await initializePayPalFundingButtons();
+    if(paymentsEnabled){const container=$('paypal-button-container');if(container)container.hidden=true;const fundingNote=$('paypalFundingNote');if(fundingNote)fundingNote.textContent='PayPal recurring billing approval opens in a secure PayPal page.';}
   }catch(e){
     paymentMode='unknown';
     paymentsEnabled=false;
@@ -1199,19 +1359,50 @@ async function authenticate(mode){const body=credentials();const data=await api(
 async function logout(){await api('/api/v1/auth/logout',{method:'POST'});setSignedOutUI();reportsCache=[];reportList.className='report-empty';reportList.textContent='Sign in to load your private report history.';reportResult.replaceChildren();notice(settingsAccountNotice,'You have signed out. Sign in again to access your private reports or checkout.','good')}
 async function checkout(){
   await configurePaymentMode();
-  if(!paymentsEnabled)throw new Error('Checkout is disabled because payment or database readiness has not been verified. Please try again after the service is configured.');
+  if(!paymentsEnabled)throw new Error('Monthly checkout is disabled until PayPal Live and database readiness are confirmed.');
   const signedIn=await loadAccount(true);
-  if(!signedIn){setNavView('settings');throw new Error('Please sign in to AutoOps Hub first. The order will be linked to the account that is signed in.')}
-  const data=await api('/api/v1/payments/paypal/order',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tier:$('tier').value})});
-  if(!data.approval_url)throw new Error('PayPal did not return an approval link. Check the configured credentials and try again.');
+  if(!signedIn){setNavView('settings');throw new Error('Please sign in before starting a subscription.');}
+  const data=await api('/api/v1/payments/paypal/subscriptions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tier:$('tier').value,marketing:marketingAttribution()})});
+  if(!data.approval_url)throw new Error('PayPal did not return a subscription approval URL.');
   let approval;
-  try{approval=new URL(data.approval_url)}catch(e){throw new Error('PayPal returned an invalid approval URL. No redirect was attempted.')}
-  const allowedHosts=['www.paypal.com','paypal.com'];
-  if(approval.protocol!=='https:'||!allowedHosts.includes(approval.hostname))throw new Error('PayPal returned an approval URL for the wrong payment environment. No redirect was attempted.');
-  notice(billingNotice,'Live PayPal order created. Redirecting to PayPal for approval.','good');
+  try{approval=new URL(data.approval_url)}catch(e){throw new Error('PayPal returned an invalid approval URL.');}
+  if(approval.protocol!=='https:'||!['www.paypal.com','paypal.com'].includes(approval.hostname))throw new Error('PayPal returned an unexpected approval host. No redirect was attempted.');
+  notice(billingNotice,'PayPal monthly subscription created. Redirecting for your approval. No job credits are issued until the first payment is verified.','good');
   window.location.assign(approval.href);
 }
-async function captureReturned(){const orderId=new URLSearchParams(window.location.search).get('token');if(!orderId)throw new Error('No PayPal order token was found. Start checkout and return here after approving the PayPal order.');const data=await api('/api/v1/payments/paypal/capture',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({order_id:orderId})});window.history.replaceState({},'',window.location.pathname+'#billing');notice(billingNotice,data.message||'Payment verification completed.','good');await loadAccount(true);await loadReports()}
+async function loadCurrentSubscription(){
+  const summary=$('currentSubscriptionSummary'),cancel=$('cancelSubscriptionBtn');
+  if(!summary||!currentUser){if(summary)summary.textContent='Sign in to view subscription status, next billing date and cancellation controls.';if(cancel)cancel.style.display='none';return;}
+  try{
+    const data=await api('/api/v1/payments/paypal/subscription');
+    const sub=data.subscription;
+    if(!sub){summary.textContent='No monthly subscription is currently linked to this account.';if(cancel)cancel.style.display='none';return;}
+    const tier=({'tier_1_51':'Starter','tier_2_83':'Team','tier_3_129':'Operations'})[sub.tier]||sub.tier;
+    const date=sub.next_billing_time?new Date(sub.next_billing_time).toLocaleString():'Not supplied by PayPal yet';
+    summary.textContent=tier+' · '+sub.status+' · Next billing: '+date;
+    if(cancel)cancel.style.display=['APPROVAL_PENDING','APPROVED','ACTIVE','PAST_DUE','SUSPENDED'].includes(sub.status)?'block':'none';
+  }catch(e){summary.textContent='Subscription status could not be loaded: '+e.message;if(cancel)cancel.style.display='none';}
+}
+async function cancelSubscription(){
+  if(!window.confirm('Cancel recurring billing for this AutoOps account?'))return;
+  const data=await api('/api/v1/payments/paypal/subscription/cancel',{method:'POST'});
+  notice(subscriptionNotice,data.message||'Cancellation submitted.','good');
+  await loadCurrentSubscription();
+}
+async function confirmSubscriptionReturned(){
+  const query=new URLSearchParams(window.location.search);
+  const subscriptionId=query.get('subscription_id')||query.get('ba_token');
+  if(subscriptionId){
+    const data=await api('/api/v1/payments/paypal/subscriptions/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subscription_id:subscriptionId})});
+    notice(billingNotice,data.message||'PayPal subscription approval verified.','good');
+  }else{
+    notice(billingNotice,'You returned from PayPal. The webhook will confirm activation and the first completed monthly payment before credits are issued.','good');
+  }
+  window.history.replaceState({},'',window.location.pathname+'#billing');
+  await loadAccount(true);
+  await loadCurrentSubscription();
+}
+async function captureReturned(){const orderId=new URLSearchParams(window.location.search).get('token');if(!orderId)throw new Error('No PayPal order token was found.');const data=await api('/api/v1/payments/paypal/capture',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({order_id:orderId})});window.history.replaceState({},'',window.location.pathname+'#billing');notice(billingNotice,data.message||'Historical one-time payment verification completed.','good');await loadAccount(true);await loadReports()}
 async function handleAuthCallback(){
  const hash=new URLSearchParams(window.location.hash.replace(/^#/,'')),query=new URLSearchParams(window.location.search);
  const accessToken=hash.get('access_token')||query.get('access_token');
@@ -1414,11 +1605,12 @@ $('updatePasswordBtn').addEventListener('click',()=>busy($('updatePasswordBtn'),
 
 $('logoutBtn').addEventListener('click',()=>busy($('logoutBtn'),logout));
 $('checkoutBtn').addEventListener('click',()=>busy($('checkoutBtn'),checkout));
+$('cancelSubscriptionBtn').addEventListener('click',()=>busy($('cancelSubscriptionBtn'),cancelSubscription));
 $('submitJobBtn').addEventListener('click',()=>busy($('submitJobBtn'),submitJob));
 $('csv').addEventListener('change',()=>{const file=$('csv').files&&$('csv').files[0];if(!file)return;lastRawPreviewFile=null;lastRawPreviewText=null;renderDiffInspector(file,null);prepareTerminal(file)});
 $('refreshBtn').addEventListener('click',()=>busy($('refreshBtn'),loadReports));
-document.querySelectorAll('.plan-select').forEach(button=>button.addEventListener('click',()=>{$('tier').value=button.dataset.tier;document.querySelectorAll('.price-card').forEach(card=>card.classList.toggle('selected-plan',card.dataset.priceTier===button.dataset.tier));document.querySelectorAll('.plan-select').forEach(b=>{b.textContent='Select '+({'tier_1_51':'Basic','tier_2_83':'Scale','tier_3_129':'Ultimate'})[b.dataset.tier];});button.textContent='Selected';notice(billingNotice,$('tier').selectedOptions[0].text+' selected. Continue to PayPal to create a one-time order.','good');$('checkoutBtn').scrollIntoView({behavior:'smooth',block:'center'})}));
-(async()=>{applyPreferences();setNavView((window.location.hash||'#overview').slice(1));try{await configurePaymentMode();if(await handleAuthCallback())return;const query=new URLSearchParams(window.location.search);if(query.get('payment')==='success'&&query.get('token')){setNavView('billing');await captureReturned();return}if(query.get('payment')==='cancelled'){setNavView('billing');notice(billingNotice,'PayPal checkout was cancelled. No payment was captured. You can choose a plan and try again.','error');window.history.replaceState({},'',window.location.pathname+'#billing')}const signed=await loadAccount(true);if(signed)await loadReports();else await loadReports()}catch(e){notice(accountNotice,e.message,'error')}})();
+document.querySelectorAll('.plan-select').forEach(button=>button.addEventListener('click',()=>{$('tier').value=button.dataset.tier;document.querySelectorAll('.price-card').forEach(card=>card.classList.toggle('selected-plan',card.dataset.priceTier===button.dataset.tier));document.querySelectorAll('.plan-select').forEach(b=>{b.textContent='Select '+({'tier_1_51':'Starter','tier_2_83':'Team','tier_3_129':'Operations'})[b.dataset.tier];});button.textContent='Selected';notice(billingNotice,$('tier').selectedOptions[0].text+' selected. Continue to PayPal to approve monthly billing.','good');$('checkoutBtn').scrollIntoView({behavior:'smooth',block:'center'})}));
+(async()=>{applyPreferences();setNavView((window.location.hash||'#overview').slice(1));try{await configurePaymentMode();if(await handleAuthCallback())return;const query=new URLSearchParams(window.location.search);if(query.get('subscription')==='success'){setNavView('billing');await confirmSubscriptionReturned();return}if(query.get('subscription')==='cancelled'){setNavView('billing');notice(billingNotice,'PayPal subscription approval was cancelled. No recurring agreement was activated.','error');window.history.replaceState({},'',window.location.pathname+'#billing')}if(query.get('payment')==='success'&&query.get('token')){setNavView('billing');await captureReturned();return}if(query.get('payment')==='cancelled'){setNavView('billing');notice(billingNotice,'PayPal checkout was cancelled. No payment was captured. You can choose a plan and try again.','error');window.history.replaceState({},'',window.location.pathname+'#billing')}const signed=await loadAccount(true);if(signed){await loadReports();await loadCurrentSubscription()}else await loadReports()}catch(e){notice(accountNotice,e.message,'error')}})();
 })();
 </script>
 </body>
@@ -1640,6 +1832,296 @@ async def paypal_public_config(response: Response):
     # the client secret and webhook ID are never returned.
     return {"enabled": True, "mode": mode, "currency": "USD", "client_id": PAYPAL_CLIENT_ID}
 
+
+
+
+SUBSCRIPTION_WEBHOOK_EVENTS = [
+    "BILLING.SUBSCRIPTION.CREATED",
+    "BILLING.SUBSCRIPTION.ACTIVATED",
+    "BILLING.SUBSCRIPTION.UPDATED",
+    "BILLING.SUBSCRIPTION.CANCELLED",
+    "BILLING.SUBSCRIPTION.SUSPENDED",
+    "BILLING.SUBSCRIPTION.EXPIRED",
+    "BILLING.SUBSCRIPTION.PAYMENT.FAILED",
+    "BILLING.SUBSCRIPTION.PAYMENT.SUCCEEDED",
+    "PAYMENT.SALE.COMPLETED",
+    "PAYMENT.SALE.REFUNDED",
+    "PAYMENT.SALE.REVERSED",
+]
+
+async def _paypal_request(method: str, path: str, token: str, *, json_body: Optional[Dict[str, Any]] = None,
+                          request_id: Optional[str] = None) -> Dict[str, Any]:
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+    if json_body is not None:
+        headers["Content-Type"] = "application/json"
+    if request_id:
+        headers["PayPal-Request-Id"] = request_id
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+            response = await client.request(method, PAYPAL_API_BASE + path, headers=headers, json=json_body)
+            response.raise_for_status()
+            return response.json() if response.content else {}
+    except httpx.HTTPStatusError as exc:
+        logger.error("PayPal API returned HTTP %s for %s %s: %s",
+                     exc.response.status_code, method, path, exc.response.text[:1200])
+        raise HTTPException(status_code=502, detail="PayPal could not complete the billing request. No subscription was activated.")
+    except httpx.HTTPError:
+        logger.exception("PayPal request failed for %s %s.", method, path)
+        raise HTTPException(status_code=503, detail="PayPal is temporarily unreachable. Please retry.")
+
+async def _ensure_paypal_subscription_webhook_events(token: str) -> None:
+    """Keep the configured live webhook subscribed to both legacy captures and recurring-billing events."""
+    if not PAYPAL_WEBHOOK_ID:
+        raise HTTPException(status_code=503, detail="The live PayPal webhook ID is not configured.")
+    webhook = await _paypal_request("GET", "/v1/notifications/webhooks/" + quote(PAYPAL_WEBHOOK_ID, safe=""), token)
+    existing = webhook.get("event_types") or []
+    existing_names = {str(item.get("name")) for item in existing if isinstance(item, dict)}
+    missing = [name for name in SUBSCRIPTION_WEBHOOK_EVENTS if name not in existing_names]
+    if missing:
+        merged = [{"name": str(item.get("name"))} for item in existing if isinstance(item, dict) and item.get("name")]
+        merged_names = {item["name"] for item in merged}
+        merged.extend({"name": name} for name in missing if name not in merged_names)
+        try:
+            await _paypal_request("PATCH", "/v1/notifications/webhooks/" + quote(PAYPAL_WEBHOOK_ID, safe=""),
+                                  token, json_body=[{"op": "replace", "path": "/event_types", "value": merged}])
+        except HTTPException:
+            logger.exception("Could not add recurring billing events to the existing PayPal webhook.")
+            raise HTTPException(status_code=503, detail="The PayPal webhook must accept recurring subscription events before subscriptions can be sold.")
+
+async def _ensure_paypal_subscription_plans(token: str) -> Dict[str, Dict[str, Any]]:
+    """Create PayPal product/plans once and persist their IDs; retries use PayPal idempotency keys."""
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Subscription billing requires the connected database.")
+    try:
+        stored = supabase.table("autoops_billing_plans").select("*").eq("active", True).execute().data or []
+        by_tier = {str(row.get("tier")): row for row in stored}
+        product_id = next((str(row.get("paypal_product_id")) for row in stored if row.get("paypal_product_id")), "")
+        if not product_id:
+            product = await _paypal_request(
+                "POST", "/v1/catalogs/products", token,
+                request_id="autoops-product-v1",
+                json_body={
+                    "name": "AutoOps Hub Monthly Operations",
+                    "description": "Monthly access to AutoOps Hub data operations and file-processing workflows.",
+                    "type": "SERVICE",
+                    "category": "SOFTWARE",
+                },
+            )
+            product_id = str(product.get("id") or "")
+            if not product_id:
+                raise HTTPException(status_code=502, detail="PayPal did not return a product ID.")
+        result: Dict[str, Dict[str, Any]] = {}
+        for tier, plan in SUBSCRIPTION_TIERS.items():
+            row = by_tier.get(tier)
+            if row and row.get("paypal_plan_id"):
+                result[tier] = row
+                continue
+            amount = plan["amount"]
+            created = await _paypal_request(
+                "POST", "/v1/billing/plans", token,
+                request_id="autoops-" + tier + "-monthly-v1",
+                json_body={
+                    "product_id": product_id,
+                    "name": "AutoOps Hub " + plan["label"] + " Monthly",
+                    "description": "Monthly subscription: " + str(plan["monthly_jobs"]) + " processing jobs and plan-specific file limits.",
+                    "status": "ACTIVE",
+                    "billing_cycles": [{
+                        "frequency": {"interval_unit": "MONTH", "interval_count": 1},
+                        "tenure_type": "REGULAR",
+                        "sequence": 1,
+                        "total_cycles": 0,
+                        "pricing_scheme": {"fixed_price": {"value": amount, "currency_code": "USD"}},
+                    }],
+                    "payment_preferences": {
+                        "auto_bill_outstanding": True,
+                        "setup_fee": {"value": "0.00", "currency_code": "USD"},
+                        "setup_fee_failure_action": "CONTINUE",
+                        "payment_failure_threshold": 2,
+                    },
+                },
+            )
+            plan_id = str(created.get("id") or "")
+            if not plan_id:
+                raise HTTPException(status_code=502, detail="PayPal did not return a billing plan ID.")
+            saved = supabase.table("autoops_billing_plans").upsert({
+                "tier": tier, "paypal_product_id": product_id, "paypal_plan_id": plan_id,
+                "amount": float(amount), "currency": "USD", "interval_unit": "MONTH",
+                "interval_count": 1, "active": True,
+            }, on_conflict="tier").execute()
+            result[tier] = (saved.data or [{
+                "tier": tier, "paypal_product_id": product_id, "paypal_plan_id": plan_id,
+                "amount": float(amount), "currency": "USD",
+            }])[0]
+        return result
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("PayPal subscription product/plan provisioning failed.")
+        raise HTTPException(status_code=503, detail="Monthly billing plans could not be provisioned. No subscription was created.")
+
+@app.get("/api/v1/payments/paypal/subscription-plans")
+async def get_paypal_subscription_plans():
+    """Public plan catalogue; IDs are not secrets, but prices are sourced from server configuration."""
+    return {
+        "currency": "USD",
+        "billing_interval": "month",
+        "plans": [
+            {"tier": tier, "name": plan["label"], "amount": plan["amount"],
+             "jobs_per_month": plan["monthly_jobs"], "max_rows": plan["max_rows"]}
+            for tier, plan in SUBSCRIPTION_TIERS.items()
+        ],
+    }
+
+@app.post("/api/v1/payments/paypal/subscriptions")
+async def create_paypal_subscription(request: Request, payload: Dict[str, Any]):
+    user = await get_authenticated_user(request)
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    tier = str(payload.get("tier", ""))
+    if tier not in SUBSCRIPTION_TIERS:
+        raise HTTPException(status_code=400, detail="Unknown monthly plan.")
+    profile = supabase.table("profiles").select("user_id,status").eq("user_id", user["user_id"]).limit(1).execute()
+    ledger = supabase.table("usage_ledger").select("profile_id").eq("profile_id", user["user_id"]).limit(1).execute()
+    if not profile.data or not ledger.data:
+        raise HTTPException(status_code=409, detail="Your account is not fully provisioned. Sign out and sign in again.")
+    if profile.data[0].get("status") == "past_due":
+        raise HTTPException(status_code=409, detail="Resolve the outstanding subscription payment before starting another plan.")
+    active = supabase.table("autoops_subscriptions").select("paypal_subscription_id,status").eq(
+        "user_id", user["user_id"]
+    ).in_("status", ["APPROVAL_PENDING", "APPROVED", "ACTIVE", "PAST_DUE", "SUSPENDED"]).limit(1).execute()
+    if active.data:
+        raise HTTPException(status_code=409, detail="An existing subscription is already linked to your account. View or cancel it in Billing & Plans.")
+    token = await _paypal_access_token()
+    await _ensure_paypal_subscription_webhook_events(token)
+    plans = await _ensure_paypal_subscription_plans(token)
+    billing_plan = plans.get(tier)
+    if not billing_plan or not billing_plan.get("paypal_plan_id"):
+        raise HTTPException(status_code=503, detail="The selected monthly plan is not ready.")
+    base_url = _public_app_url()
+    request_id = "ao-sub-" + uuid4().hex
+    body = {
+        "plan_id": billing_plan["paypal_plan_id"],
+        "custom_id": user["user_id"],
+        "subscriber": {"email_address": user.get("email")} if user.get("email") else {},
+        "application_context": {
+            "brand_name": "AutoOps Hub",
+            "locale": "en-US",
+            "user_action": "SUBSCRIBE_NOW",
+            "shipping_preference": "NO_SHIPPING",
+            "return_url": base_url + "/?subscription=success",
+            "cancel_url": base_url + "/?subscription=cancelled",
+        },
+    }
+    created = await _paypal_request("POST", "/v1/billing/subscriptions", token, json_body=body, request_id=request_id)
+    subscription_id = str(created.get("id") or "")
+    approval_url = next((item.get("href") for item in (created.get("links") or [])
+                         if item.get("rel") in {"approve", "payer-action"}), None)
+    if not subscription_id or not approval_url:
+        raise HTTPException(status_code=502, detail="PayPal did not return a valid subscription approval link.")
+    try:
+        supabase.table("autoops_subscriptions").insert({
+            "paypal_subscription_id": subscription_id,
+            "paypal_plan_id": billing_plan["paypal_plan_id"],
+            "user_id": user["user_id"],
+            "tier": tier,
+            "status": "APPROVAL_PENDING",
+        }).execute()
+    except Exception:
+        logger.exception("Could not persist new PayPal subscription; cancelling it to avoid an untracked renewal.")
+        try:
+            await _paypal_request("POST", "/v1/billing/subscriptions/" + quote(subscription_id, safe="") + "/cancel",
+                                  token, json_body={"reason": "AutoOps could not persist the subscription record."})
+        except Exception:
+            logger.exception("Orphan subscription cancellation could not be confirmed.")
+        raise HTTPException(status_code=503, detail="The subscription could not be safely recorded; the PayPal approval was cancelled.")
+    marketing = _marketing_fields(payload.get("marketing") or {})
+    _record_marketing_attribution(str(user["user_id"]), marketing)
+    _record_marketing_event(str(user["user_id"]), "subscription-checkout:" + subscription_id,
+                            "checkout_started", marketing, value=float(SUBSCRIPTION_TIERS[tier]["amount"]),
+                            metadata={"tier": tier, "billing_interval": "month"})
+    return {
+        "subscription_id": subscription_id, "approval_url": approval_url,
+        "tier": tier, "amount": SUBSCRIPTION_TIERS[tier]["amount"], "currency": "USD",
+        "billing_interval": "month", "status": created.get("status", "APPROVAL_PENDING"),
+    }
+
+@app.post("/api/v1/payments/paypal/subscriptions/confirm")
+async def confirm_paypal_subscription(request: Request, payload: Dict[str, Any]):
+    user = await get_authenticated_user(request)
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    subscription_id = str(payload.get("subscription_id", "")).strip()
+    if not subscription_id or len(subscription_id) > 128:
+        raise HTTPException(status_code=400, detail="A valid PayPal subscription ID is required.")
+    rows = supabase.table("autoops_subscriptions").select("*").eq(
+        "paypal_subscription_id", subscription_id
+    ).eq("user_id", user["user_id"]).limit(1).execute()
+    if not rows.data:
+        raise HTTPException(status_code=404, detail="This subscription is not linked to your account.")
+    token = await _paypal_access_token()
+    remote = await _paypal_request("GET", "/v1/billing/subscriptions/" + quote(subscription_id, safe=""), token)
+    saved = rows.data[0]
+    if remote.get("custom_id") != user["user_id"] or remote.get("plan_id") != saved["paypal_plan_id"]:
+        raise HTTPException(status_code=409, detail="PayPal subscription ownership or plan does not match.")
+    status_value = str(remote.get("status", "APPROVAL_PENDING"))
+    if status_value not in {"APPROVAL_PENDING", "APPROVED", "ACTIVE", "SUSPENDED", "CANCELLED", "EXPIRED"}:
+        raise HTTPException(status_code=409, detail="PayPal returned an unrecognized subscription status.")
+    billing_info = remote.get("billing_info") or {}
+    current_period_end = billing_info.get("next_billing_time")
+    supabase.table("autoops_subscriptions").update({
+        "status": status_value,
+        "payer_email": ((remote.get("subscriber") or {}).get("email_address")),
+        "current_period_end": current_period_end,
+        "last_event_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }).eq("paypal_subscription_id", subscription_id).execute()
+    return {
+        "success": True, "subscription_id": subscription_id, "status": status_value,
+        "next_billing_time": current_period_end, "tier": saved["tier"],
+        "message": "PayPal subscription status verified. Monthly job allowance is granted only after a verified recurring payment.",
+    }
+
+@app.get("/api/v1/payments/paypal/subscription")
+async def get_customer_paypal_subscription(request: Request):
+    user = await get_authenticated_user(request)
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    rows = supabase.table("autoops_subscriptions").select(
+        "paypal_subscription_id,tier,status,current_period_end,created_at,cancelled_at"
+    ).eq("user_id", user["user_id"]).order("created_at", desc=True).limit(1).execute()
+    if not rows.data:
+        return {"subscription": None}
+    row = rows.data[0]
+    return {
+        "subscription": {
+            "id": row["paypal_subscription_id"], "tier": row["tier"], "status": row["status"],
+            "next_billing_time": row.get("current_period_end"), "created_at": row.get("created_at"),
+            "cancelled_at": row.get("cancelled_at"),
+        }
+    }
+
+@app.post("/api/v1/payments/paypal/subscription/cancel")
+async def cancel_customer_paypal_subscription(request: Request):
+    user = await get_authenticated_user(request)
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Database is not connected.")
+    rows = supabase.table("autoops_subscriptions").select("*").eq(
+        "user_id", user["user_id"]
+    ).in_("status", ["APPROVAL_PENDING", "APPROVED", "ACTIVE", "PAST_DUE", "SUSPENDED"]).order(
+        "created_at", desc=True
+    ).limit(1).execute()
+    if not rows.data:
+        raise HTTPException(status_code=404, detail="No cancellable subscription was found.")
+    row = rows.data[0]
+    token = await _paypal_access_token()
+    await _paypal_request("POST", "/v1/billing/subscriptions/" + quote(row["paypal_subscription_id"], safe="") + "/cancel",
+                          token, json_body={"reason": "Customer requested cancellation from AutoOps Hub."})
+    now = datetime.now(timezone.utc).isoformat()
+    supabase.table("autoops_subscriptions").update({
+        "status": "CANCELLED", "cancelled_at": now, "last_event_at": now, "updated_at": now,
+    }).eq("paypal_subscription_id", row["paypal_subscription_id"]).execute()
+    supabase.table("profiles").update({"status": "canceled"}).eq("user_id", user["user_id"]).execute()
+    return {"success": True, "status": "CANCELLED", "message": "PayPal subscription cancellation was submitted and account processing access has been stopped."}
 
 @app.post("/api/v1/payments/paypal/order")
 async def create_paypal_order(request: Request, payload: Dict[str, Any]):

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Supplier CSV Preflight: Detect Duplicate SKUs & Bad Prices | AutoOps Hub</title>
+<meta name="description" content="Check supplier catalog CSVs before import. Normalize SKU, product, price and stock columns, preserve every row, and flag duplicate SKUs or invalid values for review.">
+<meta name="robots" content="index,follow">
+<link rel="canonical" href="https://autoops-hub-public.onrender.com/supplier-catalog-preflight.html">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Supplier CSV Preflight | AutoOps Hub">
+<meta property="og:description" content="Find duplicate SKU rows, invalid prices and stock values before importing a supplier file.">
+<meta property="og:url" content="https://autoops-hub-public.onrender.com/supplier-catalog-preflight.html">
+<style>
+:root{color-scheme:dark;--bg:#080e18;--panel:#101b2b;--line:#263951;--text:#edf3fc;--muted:#9aabc0;--blue:#a9caff;--teal:#75e0cc}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 70% -10%,#203958 0,transparent 40%),var(--bg);color:var(--text);font:16px/1.65 Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+a{color:var(--blue)}.wrap{max-width:980px;margin:auto;padding:0 24px}.nav{display:flex;justify-content:space-between;align-items:center;padding:24px 0;border-bottom:1px solid #1e2c40}.brand{font-weight:850;letter-spacing:-.04em;font-size:20px}.brand span{color:var(--teal)}
+.hero{padding:76px 0 44px;max-width:790px}.eyebrow{color:var(--teal);font-size:12px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}.hero h1{font-size:clamp(36px,6vw,60px);line-height:1.08;letter-spacing:-.05em;margin:14px 0}.hero p{font-size:18px;color:var(--muted)}
+.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:24px}.btn{display:inline-block;padding:12px 18px;border-radius:12px;background:linear-gradient(105deg,#a9caff,#75e0cc);color:#091624;font-weight:850;text-decoration:none}.btn.secondary{background:#15243a;border:1px solid #314663;color:var(--text)}
+section{padding:30px 0}.title{font-size:27px;letter-spacing:-.035em;margin:0 0 8px}.sub{color:var(--muted);margin:0 0 20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}.card{background:linear-gradient(145deg,#111e30,#0c1523);border:1px solid var(--line);border-radius:18px;padding:20px}.card h3{margin:0 0 7px}.card p{color:var(--muted);font-size:14px;margin:0}.tag{display:inline-block;border:1px solid #315448;background:#102720;color:#a8f0df;border-radius:999px;padding:5px 9px;font-size:11px;font-weight:800}.notice{border-left:3px solid var(--teal);padding:12px 16px;background:#0f1c29;color:#c4d2e5;font-size:14px;margin-top:18px}.code{background:#07101b;border:1px solid #263951;border-radius:12px;padding:15px;overflow:auto;font:13px/1.6 ui-monospace,Consolas,monospace;color:#c8d9ef}.footer{border-top:1px solid #1e2c40;margin-top:36px;padding:24px 0 34px;color:var(--muted);font-size:13px}
+</style>
+</head>
+<body><div class="wrap">
+<nav class="nav"><div class="brand">AutoOps <span>Hub</span></div><a href="/">All file workflows</a></nav>
+<main>
+<header class="hero">
+<div class="eyebrow">Supplier catalog preflight</div>
+<h1>Catch supplier-file problems before they reach your store.</h1>
+<p>Check a small CSV before importing it. AutoOps Hub standardizes catalog columns, normalizes common price formats, checks stock values, and flags repeated SKUs so you can review conflicts instead of silently losing rows.</p>
+<div class="actions"><a class="btn" href="https://autoops-hub-production.onrender.com/?utm_source=organic_search&utm_medium=landing_page&utm_campaign=supplier_catalog_preflight">Run a free preflight ↗</a><a class="btn secondary" href="examples/supplier-catalog-sample.csv" download>Download sample CSV</a></div>
+<div class="notice"><strong>Free evaluation:</strong> up to 100 data rows per file and two jobs per account. Sign in to save job history. Larger recurring subscription plans are being prepared and are not yet available for purchase.</div>
+</header>
+<section>
+<h2 class="title">What the current preflight checks</h2><p class="sub">The current catalog operation is file-in/file-out. It does not connect to or modify a Shopify, WooCommerce or ERP store.</p>
+<div class="grid">
+<article class="card"><span class="tag">SKU integrity</span><h3>Duplicate SKU flags</h3><p>Reports duplicate SKU rows with source row numbers and preserves all rows. It does not choose a winning row for you.</p></article>
+<article class="card"><span class="tag">Price checks</span><h3>Common price formats</h3><p>Normalizes common currency-marked values and comma/dot decimal formats. Ambiguous or invalid values remain flagged for human review.</p></article>
+<article class="card"><span class="tag">Stock checks</span><h3>Inventory values</h3><p>Checks whether stock quantities can be interpreted as non-negative whole numbers and flags invalid values.</p></article>
+<article class="card"><span class="tag">Safe output</span><h3>Keep every source row</h3><p>Duplicate rows are not silently discarded. Review the exception report and decide what should be changed before import.</p></article>
+</div>
+</section>
+<section>
+<h2 class="title">Example input</h2><p class="sub">This fictional file contains a duplicate SKU and an invalid price. AutoOps reports the conflict rather than guessing which row is correct.</p>
+<pre class="code">sku,name,price,stock
+00412,Widget,"1.299,00",4
+00412,Widget updated,$15.00,7
+B-2,Gadget,not-a-price,3</pre>
+<div class="notice">For a real CSV, quote fields that contain commas, for example <code>"1.299,00"</code>. Keep SKUs and barcodes as text in Excel; if Excel has already converted a numeric identifier and removed leading zeros, the original zeros cannot be reliably reconstructed.</div>
+</section>
+<section>
+<h2 class="title">How to use it</h2>
+<div class="grid">
+<article class="card"><h3>1. Prepare a safe sample</h3><p>Use 5–100 representative rows. Remove customer names, emails, supplier contracts and other confidential data.</p></article>
+<article class="card"><h3>2. Select the workload</h3><p>Open the workspace, sign in, upload a CSV and choose “Supplier catalog preflight”.</p></article>
+<article class="card"><h3>3. Review before importing</h3><p>Download the output and check duplicate SKU rows, price flags and inventory flags. Test a small import batch in your store yourself.</p></article>
+</div>
+<div class="actions"><a class="btn" href="https://autoops-hub-production.onrender.com/?utm_source=organic_search&utm_medium=landing_page&utm_campaign=supplier_catalog_preflight">Open the free workspace ↗</a></div>
+</section>
+<section>
+<h2 class="title">Important limitations</h2>
+<ul>
+<li>No direct store connection or product publishing.</li>
+<li>No automatic variant grouping, image mapping, metafield mapping or Shopify-template generation.</li>
+<li>No supplier scraping, price monitoring or inventory synchronization.</li>
+<li>No AI inference of missing product data. Uncertain values require your review.</li>
+<li>Do not upload payment data, personal information, passwords, API keys or confidential supplier data.</li>
+</ul>
+<p class="sub">The product will not claim an import is safe merely because a file passed normalization.</p>
+</section>
+<section>
+<h2 class="title">Need a monthly plan?</h2><p class="sub">Recurring subscriptions are being integrated. We are validating the monthly job limits and payment lifecycle before taking recurring payments. No subscription is active or being charged from this page today.</p>
+<p>For product feedback or early-access interest, contact <a href="mailto:joramalphaeus@gmail.com?subject=AutoOps%20Hub%20monthly%20plan%20interest">AutoOps Hub support</a>. Do not attach confidential files or credentials.</p>
+</section>
+</main>
+<footer class="footer">AutoOps Hub · Supplier catalog preflight · <a href="/">Home</a> · <a href="https://autoops-hub-production.onrender.com/">Open workspace</a></footer>
+</div></body></html>
