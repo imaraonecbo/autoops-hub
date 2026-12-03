@@ -23,6 +23,20 @@ class ProductionReadinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.status_code, 503)
         auth_call.assert_not_awaited()
 
+    async def test_signup_requires_explicit_production_public_url(self):
+        with (
+            patch.dict(app_module.os.environ, {"PUBLIC_APP_URL": ""}),
+            patch.object(app_module, "_supabase_auth_call", new=AsyncMock()) as auth_call,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await app_module.auth_signup(
+                    {"email": "customer@example.com", "password": "secure-password-123"},
+                    Response(),
+                )
+
+        self.assertEqual(raised.exception.status_code, 503)
+        auth_call.assert_not_awaited()
+
     async def test_liveness_does_not_depend_on_database(self):
         with patch.object(app_module, "supabase", None):
             response = await app_module.liveness_check()
