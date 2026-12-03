@@ -105,6 +105,15 @@ class MultiFormatProcessorTests(unittest.TestCase):
         self.assertEqual(result["summary"]["invalid_prices"], 1)
         self.assertEqual(result["summary"]["sync_status"], "review_required")
 
+    def test_ambiguous_single_comma_price_is_flagged_not_guessed(self):
+        content = b'sku,name,price,stock\nA-1,Widget,"1,299",4\n'
+        result = fp.process_data_file("catalog.csv", content, "free", "catalog_normalize")
+        rows = list(__import__("csv").reader(io.StringIO(result["formatted_result"])))
+        price_idx = rows[0].index("price")
+        self.assertEqual(rows[1][price_idx], "1,299")
+        self.assertEqual(result["summary"]["invalid_prices"], 1)
+        self.assertEqual(result["summary"]["sync_status"], "review_required")
+
     def test_ultimate_order_export_normalizes_money_phone_address_and_currency(self):
         content = b"shipping_address,phone_number,total,currency\n  12 Main   Street ,+1 (555) 123-4567,$1,200.50,usd\n"
         # Quoting is necessary because the amount contains a comma.
