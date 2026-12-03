@@ -18,6 +18,13 @@ a{color:var(--blue)}.wrap{max-width:980px;margin:auto;padding:0 24px}.nav{displa
 .hero{padding:76px 0 44px;max-width:790px}.eyebrow{color:var(--teal);font-size:12px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}.hero h1{font-size:clamp(36px,6vw,60px);line-height:1.08;letter-spacing:-.05em;margin:14px 0}.hero p{font-size:18px;color:var(--muted)}
 .actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:24px}.btn{display:inline-block;padding:12px 18px;border-radius:12px;background:linear-gradient(105deg,#a9caff,#75e0cc);color:#091624;font-weight:850;text-decoration:none}.btn.secondary{background:#15243a;border:1px solid #314663;color:var(--text)}
 section{padding:30px 0}.title{font-size:27px;letter-spacing:-.035em;margin:0 0 8px}.sub{color:var(--muted);margin:0 0 20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}.card{background:linear-gradient(145deg,#111e30,#0c1523);border:1px solid var(--line);border-radius:18px;padding:20px}.card h3{margin:0 0 7px}.card p{color:var(--muted);font-size:14px;margin:0}.tag{display:inline-block;border:1px solid #315448;background:#102720;color:#a8f0df;border-radius:999px;padding:5px 9px;font-size:11px;font-weight:800}.notice{border-left:3px solid var(--teal);padding:12px 16px;background:#0f1c29;color:#c4d2e5;font-size:14px;margin-top:18px}.code{background:#07101b;border:1px solid #263951;border-radius:12px;padding:15px;overflow:auto;font:13px/1.6 ui-monospace,Consolas,monospace;color:#c8d9ef}.footer{border-top:1px solid #1e2c40;margin-top:36px;padding:24px 0 34px;color:var(--muted);font-size:13px}
+.demo-controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:18px 0}
+.demo-controls input[type=file]{max-width:100%;padding:10px;border:1px solid var(--line);border-radius:10px;background:#0a1422;color:var(--text)}
+.demo-results{margin-top:18px}.demo-table-wrap{overflow:auto;border:1px solid var(--line);border-radius:12px;margin-top:14px}
+.demo-table{border-collapse:collapse;width:100%;min-width:620px;font-size:13px}.demo-table th,.demo-table td{padding:9px 11px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+.demo-table th{background:#14243a;color:#d9e7fb}.demo-table td{color:#c4d2e5}
+.demo-kpi{font-size:24px;font-weight:850}.demo-kpi-label{font-size:12px;color:var(--muted)}
+
 </style>
 </head>
 <body><div class="wrap">
@@ -47,6 +54,27 @@ section{padding:30px 0}.title{font-size:27px;letter-spacing:-.035em;margin:0 0 8
 B-2,Gadget,not-a-price,3</pre>
 <div class="notice">For a real CSV, quote fields that contain commas, for example <code>"1.299,00"</code>. Keep SKUs and barcodes as text in Excel; if Excel has already converted a numeric identifier and removed leading zeros, the original zeros cannot be reliably reconstructed.</div>
 </section>
+<section id="instant-demo">
+<h2 class="title">Try a supplier preflight now — no account needed</h2>
+<p class="sub">Choose the included sample or a CSV from your device. This preview runs inside your browser: the selected file is not uploaded, stored or sent to AutoOps Hub. Limit: 100 data rows and 1 MB per demo file.</p>
+<div class="card">
+  <label for="demoCsv"><strong>Select a supplier CSV file</strong></label>
+  <div class="demo-controls">
+    <input id="demoCsv" type="file" accept=".csv,text/csv">
+    <button class="btn" id="runDemo" type="button">Run local preflight</button>
+    <button class="btn secondary" id="loadDemoSample" type="button">Use example file</button>
+    <a class="btn secondary" id="downloadDemo" href="#" download="autoops-supplier-preflight.csv" hidden>Download checked CSV</a>
+  </div>
+  <p class="small" id="demoStatus" role="status" aria-live="polite">No file selected. Try the example file to see how duplicate SKUs and invalid prices are reported.</p>
+  <div class="demo-results" id="demoResults" hidden>
+    <div class="grid" id="demoMetrics"></div>
+    <div class="notice" id="demoIssues"></div>
+    <h3>Output preview</h3>
+    <p class="small">Showing the first 10 rows. The downloadable CSV contains every source row; duplicates are flagged, never silently removed.</p>
+    <div class="demo-table-wrap" id="demoPreview"></div>
+  </div>
+</div>
+</section>
 <section>
 <h2 class="title">How to use it</h2>
 <div class="grid">
@@ -73,4 +101,184 @@ B-2,Gadget,not-a-price,3</pre>
 </section>
 </main>
 <footer class="footer">AutoOps Hub · Supplier catalog preflight · <a href="/">Home</a> · <a href="https://autoops-hub-production.onrender.com/">Open workspace</a></footer>
-</div></body></html>
+</div><script>
+(function(){
+  "use strict";
+  const fileInput=document.getElementById("demoCsv");
+  const runButton=document.getElementById("runDemo");
+  const sampleButton=document.getElementById("loadDemoSample");
+  const status=document.getElementById("demoStatus");
+  const results=document.getElementById("demoResults");
+  const metrics=document.getElementById("demoMetrics");
+  const issues=document.getElementById("demoIssues");
+  const preview=document.getElementById("demoPreview");
+  const download=document.getElementById("downloadDemo");
+  let sampleText=null;
+  let objectUrl=null;
+
+  function parseCsv(text){
+    const rows=[];let row=[];let field="";let quoted=false;
+    for(let i=0;i<text.length;i++){
+      const ch=text[i];
+      if(quoted){
+        if(ch==='"'&&text[i+1]==='"'){field+='"';i++;}
+        else if(ch==='"'){quoted=false;}
+        else{field+=ch;}
+      }else if(ch==='"'&&field.length===0){quoted=true;}
+      else if(ch===","){row.push(field);field="";}
+      else if(ch==="\n"){row.push(field.replace(/\r$/,""));field="";rows.push(row);row=[];}
+      else{field+=ch;}
+    }
+    if(quoted)throw new Error("The CSV has an unclosed quoted field. Check the row containing the quotation mark.");
+    if(field.length||row.length){row.push(field.replace(/\r$/,""));rows.push(row);}
+    return rows;
+  }
+
+  function normalizeHeader(value){
+    return String(value==null?"":value).trim().toLowerCase()
+      .replace(/\s+/g,"_").replace(/[^a-z0-9_]+/g,"_").replace(/_+/g,"_").replace(/^_|_$/g,"");
+  }
+
+  function money(value){
+    const original=String(value==null?"":value).trim();
+    let cleaned=original.replace(/[$€£¥\s]/g,"").replace(/(usd|eur|gbp|kes|ksh)/ig,"");
+    if(!cleaned)return {value:"",valid:true};
+    if(cleaned.includes(",")&&cleaned.includes(".")){
+      if(cleaned.lastIndexOf(",")>cleaned.lastIndexOf("."))cleaned=cleaned.replace(/\./g,"").replace(",",".");
+      else cleaned=cleaned.replace(/,/g,"");
+    }else if(cleaned.includes(",")){
+      const parts=cleaned.split(",");
+      if(parts.length===2&&parts[1].length===3)return {value:original,valid:false};
+      if(parts.length>2){
+        if(!parts.slice(1).every(part=>part.length===3&&/^\d+$/.test(part)))return {value:original,valid:false};
+        cleaned=parts.join("");
+      }else cleaned=cleaned.replace(",",".");
+    }else if(cleaned.includes(".")){
+      const parts=cleaned.split(".");
+      if(parts.length===2&&parts[1].length===3)return {value:original,valid:false};
+      if(parts.length>2){
+        if(!parts.slice(1).every(part=>part.length===3&&/^\d+$/.test(part)))return {value:original,valid:false};
+        cleaned=parts.join("");
+      }
+    }
+    if(!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(cleaned))return {value:original,valid:false};
+    const amount=Number(cleaned);
+    if(!Number.isFinite(amount))return {value:original,valid:false};
+    return {value:amount.toFixed(2),valid:true};
+  }
+
+  function csvCell(value){
+    const text=String(value==null?"":value);
+    return /[",\r\n]/.test(text)?'"'+text.replace(/"/g,'""')+'"':text;
+  }
+
+  function escapeHtml(value){
+    return String(value==null?"":value).replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+  }
+
+  function processCsv(text){
+    const raw=parseCsv(text.replace(/^\uFEFF/,""));
+    if(!raw.length)throw new Error("The CSV is empty.");
+    const headers=raw[0].map(normalizeHeader);
+    if(!headers.some(Boolean))throw new Error("A header row is required.");
+    let rows=raw.slice(1).filter((row,index)=>!(row.length===1&&row[0]===""&&index===raw.length-2));
+    const widest=Math.max(headers.length,...rows.map(row=>row.length));
+    while(headers.length<widest)headers.push("extra_column_"+(headers.length-raw[0].length+1));
+    rows=rows.map(row=>row.concat(Array(Math.max(0,headers.length-row.length)).fill("")).slice(0,headers.length));
+    const aliases={sku:"product_sku",item_sku:"product_sku",product_id:"product_sku",title:"product_name",name:"product_name",unit_price:"price",retail_price:"price",price_usd:"price",stock:"inventory_quantity",stock_quantity:"inventory_quantity",quantity_on_hand:"inventory_quantity",inventory:"inventory_quantity"};
+    for(let i=0;i<headers.length;i++)headers[i]=aliases[headers[i]]||headers[i];
+    for(const required of ["product_sku","product_name","price","inventory_quantity"]){
+      if(!headers.includes(required)){headers.push(required);rows=rows.map(row=>row.concat(""));rows=rows.map(row=>row.concat(Array(Math.max(0,headers.length-row.length)).fill("")));}
+    }
+    const pos={};headers.forEach((header,i)=>{if(!(header in pos))pos[header]=i;});
+    let invalidPrices=0,invalidInventory=0;
+    const firstSkuRows=new Map(),duplicateRows=[];
+    const cleanedRows=rows.map((source,index)=>{
+      const row=source.slice();
+      row[pos.product_sku]=String(row[pos.product_sku]||"").trim();
+      row[pos.product_name]=String(row[pos.product_name]||"").trim();
+      const price=money(row[pos.price]);
+      row[pos.price]=price.value;if(!price.valid)invalidPrices++;
+      const rawStock=String(row[pos.inventory_quantity]||"").replace(/[,\s]/g,"");
+      if(!rawStock)row[pos.inventory_quantity]="0";
+      else{
+        const stock=Number(rawStock);
+        if(!Number.isFinite(stock)||!Number.isInteger(stock)||stock<0){invalidInventory++;row[pos.inventory_quantity]="";}
+        else row[pos.inventory_quantity]=String(stock);
+      }
+      const sku=String(row[pos.product_sku]||"").trim().toLowerCase();
+      const sourceRow=index+2;
+      if(sku){
+        if(firstSkuRows.has(sku))duplicateRows.push(sourceRow);
+        else firstSkuRows.set(sku,sourceRow);
+      }
+      return row;
+    });
+    return {headers,rows:cleanedRows,duplicateRows,invalidPrices,invalidInventory};
+  }
+
+  function renderTable(headers,rows){
+    const visible=rows.slice(0,10);
+    let html="<table class=\\"demo-table\\"><thead><tr>";
+    headers.forEach(header=>{html+="<th>"+escapeHtml(header)+"</th>";});
+    html+="</tr></thead><tbody>";
+    visible.forEach(row=>{html+="<tr>";headers.forEach((_,i)=>{html+="<td>"+escapeHtml(row[i])+"</td>";});html+="</tr>";});
+    html+="</tbody></table>";
+    preview.innerHTML=html;
+  }
+
+  function showResult(result){
+    const duplicateCount=result.duplicateRows.length;
+    const kpis=[
+      ["Rows checked",result.rows.length],
+      ["Duplicate SKU rows",duplicateCount],
+      ["Invalid prices",result.invalidPrices],
+      ["Invalid stock values",result.invalidInventory]
+    ];
+    metrics.innerHTML=kpis.map(item=>'<article class="card"><div class="demo-kpi">'+item[1]+'</div><div class="demo-kpi-label">'+escapeHtml(item[0])+'</div></article>').join("");
+    const parts=[];
+    if(duplicateCount)parts.push("Duplicate SKU rows: "+result.duplicateRows.join(", ")+".");
+    if(result.invalidPrices)parts.push(result.invalidPrices+" price value(s) need review.");
+    if(result.invalidInventory)parts.push(result.invalidInventory+" inventory value(s) need review.");
+    if(!parts.length)parts.push("No duplicate SKUs, invalid prices or invalid stock values were detected by these checks. Review the output before importing.");
+    issues.textContent=parts.join(" ");
+    renderTable(result.headers,result.rows);
+    const csv=[result.headers,...result.rows].map(row=>row.map(csvCell).join(",")).join("\r\n")+"\r\n";
+    if(objectUrl)URL.revokeObjectURL(objectUrl);
+    objectUrl=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
+    download.href=objectUrl;
+    download.hidden=false;
+    results.hidden=false;
+  }
+
+  async function run(){
+    runButton.disabled=true;download.hidden=true;results.hidden=true;
+    try{
+      let text;
+      if(sampleText!==null){text=sampleText;sampleText=null;}
+      else{
+        const file=fileInput.files&&fileInput.files[0];
+        if(!file)throw new Error("Choose a CSV file or load the example first.");
+        if(file.size>1024*1024)throw new Error("The local preview limit is 1 MB.");
+        if(!file.name.toLowerCase().endsWith(".csv"))throw new Error("Choose a .csv file.");
+        text=await file.text();
+      }
+      const result=processCsv(text);
+      if(result.rows.length>100)throw new Error("This local preview supports up to 100 data rows. Sign in to use the account-based workflow for larger files.");
+      showResult(result);
+      status.textContent="Local preview complete. Your file was processed in this browser only; nothing was uploaded. Download the checked CSV below.";
+    }catch(error){
+      status.textContent=error&&error.message?error.message:"The local preflight could not process this file.";
+    }finally{runButton.disabled=false;}
+  }
+
+  runButton.addEventListener("click",run);
+  sampleButton.addEventListener("click",function(){
+    sampleText='sku,name,price,stock\r\n00412,Widget,"1.299,00",4\r\n00412,Widget updated,15.00,7\r\nB-2,Gadget,not-a-price,3\r\nB-3,Accessory,7.50,12\r\n';
+    fileInput.value="";
+    status.textContent="Example loaded. Select Run local preflight to see the duplicate SKU and invalid-price flags.";
+    results.hidden=true;download.hidden=true;
+  });
+  fileInput.addEventListener("change",function(){sampleText=null;status.textContent=fileInput.files&&fileInput.files[0]?"File selected; click Run local preflight.":"No file selected.";results.hidden=true;download.hidden=true;});
+})();
+</script></body></html>
