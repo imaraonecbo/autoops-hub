@@ -219,7 +219,7 @@ B-2,Gadget,not-a-price,3</pre>
 
   function renderTable(headers,rows){
     const visible=rows.slice(0,10);
-    let html="<table class=\\"demo-table\\"><thead><tr>";
+    let html="<table class=\"demo-table\"><thead><tr>";
     headers.forEach(header=>{html+="<th>"+escapeHtml(header)+"</th>";});
     html+="</tr></thead><tbody>";
     visible.forEach(row=>{html+="<tr>";headers.forEach((_,i)=>{html+="<td>"+escapeHtml(row[i])+"</td>";});html+="</tr>";});
