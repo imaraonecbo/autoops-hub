@@ -14,7 +14,7 @@ from typing import Dict, Any, Optional
 from urllib.parse import quote, urlsplit
 from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Form, Request, status
 from backend import file_processors
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from supabase import create_client, Client
@@ -831,9 +831,15 @@ def _record_marketing_event(
         logger.exception("Marketing event %s could not be recorded.", event_name)
 
 
+@app.get("/health/live")
+async def liveness_check():
+    """Process liveness only; deliberately does not depend on Supabase or PayPal."""
+    return {"status": "ok"}
+
+
 @app.get("/api/v1/health")
 async def health_check():
-    """Non-sensitive readiness probe; checks actual PostgREST connectivity."""
+    """Application readiness probe; returns HTTP 503 when the database is unavailable."""
     mode = _paypal_mode()
     paypal_ready = _paypal_credentials_configured() and mode == "live" and PAYPAL_LIVE_ENABLED
     result = {
@@ -850,12 +856,17 @@ async def health_check():
         try:
             supabase.table("profiles").select("user_id").limit(1).execute()
             result["database_reachable"] = True
-        except Exception:
-            logger.exception("Supabase readiness query failed.")
+        except Exception as exc:
+            # Do not turn a failed readiness probe into HTTP 200 or emit SDK traceback noise.
+            logger.warning("Supabase readiness query failed (%s).", type(exc).__name__)
             result["status"] = "degraded"
     else:
         result["status"] = "degraded"
-    return result
+
+    return JSONResponse(
+        status_code=200 if result["status"] == "ok" else 503,
+        content=result,
+    )
 
 @app.get("/", response_class=HTMLResponse)
 async def customer_portal():
@@ -1430,7 +1441,9 @@ async def auth_signup(payload: Dict[str, Any], response: Response):
     password = str(payload.get("password", ""))
     if "@" not in email or len(password) < 10:
         raise HTTPException(status_code=400, detail="Enter a valid email and a password of at least 10 characters.")
-    public_app_url = os.getenv("PUBLIC_APP_URL", "https://autoops-hub-staging.onrender.com").rstrip("/")
+    # Production email confirmations must return to the same explicitly configured app;
+    # never silently send a production customer to the staging deployment.
+    public_app_url = _public_app_url()
     confirmation_redirect = f"{public_app_url}/?auth=confirmed"
     auth_path = "signup?redirect_to=" + quote(confirmation_redirect, safe="")
     auth_data = await _supabase_auth_call(auth_path, {"email": email, "password": password})
