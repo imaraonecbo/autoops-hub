@@ -173,9 +173,18 @@ def _money(value: str) -> tuple[str, bool]:
         else:
             cleaned = cleaned.replace(",", "")
     elif "," in cleaned:
-        # A three-digit trailing group is conventionally a thousands separator.
-        tail = cleaned.rsplit(",", 1)[-1]
-        cleaned = cleaned.replace(",", "") if len(tail) == 3 else cleaned.replace(",", ".")
+        # A single comma with three trailing digits is locale-ambiguous (1,299 can
+        # mean either one thousand two hundred ninety-nine or 1.299). Flag it.
+        parts = cleaned.split(",")
+        if len(parts) == 2 and len(parts[1]) == 3:
+            return value.strip(), False
+        if len(parts) > 2:
+            # Multiple comma-separated three-digit groups are unambiguous grouping.
+            if not all(len(group) == 3 and group.isdigit() for group in parts[1:]):
+                return value.strip(), False
+            cleaned = "".join(parts)
+        else:
+            cleaned = cleaned.replace(",", ".")
     elif "." in cleaned:
         # A single dot with exactly three trailing digits is ambiguous (1.299 may
         # mean 1.299 or 1,299). Preserve it for manual review instead of guessing.
