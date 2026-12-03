@@ -1,0 +1,82 @@
+name: Public site validation
+on:
+  pull_request:
+    branches:
+      - production-paypal-live-20261028
+    paths:
+      - "public-site/**"
+      - ".github/workflows/public-site-validation.yml"
+  push:
+    branches:
+      - production-paypal-live-20261028
+      - supplier-preflight-launch-20261203
+    paths:
+      - "public-site/**"
+      - ".github/workflows/public-site-validation.yml"
+permissions:
+  contents: read
+jobs:
+  validate-public-site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate public pages, local demo JavaScript and sample links
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f public-site/index.html
+          test -f public-site/supplier-catalog-preflight.html
+          test -f public-site/examples/supplier-catalog-sample.csv
+          grep -q 'supplier-catalog-preflight.html' public-site/index.html
+          grep -q 'supplier-catalog-preflight.html' public-site/sitemap.xml
+          grep -q 'href="#instant-demo"' public-site/supplier-catalog-preflight.html
+          python - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          class PageCheck(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.ids = set()
+                  self.scripts = []
+                  self._inside_script = False
+                  self._current_script = []
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  element_id = attrs.get("id")
+                  if element_id:
+                      if element_id in self.ids:
+                          raise SystemExit(f"Duplicate HTML id: {element_id}")
+                      self.ids.add(element_id)
+                  if tag == "script":
+                      self._inside_script = True
+                      self._current_script = []
+
+              def handle_data(self, data):
+                  if self._inside_script:
+                      self._current_script.append(data)
+
+              def handle_endtag(self, tag):
+                  if tag == "script" and self._inside_script:
+                      self.scripts.append("".join(self._current_script))
+                      self._inside_script = False
+                      self._current_script = []
+
+          page = Path("public-site/supplier-catalog-preflight.html")
+          parser = PageCheck()
+          parser.feed(page.read_text(encoding="utf-8"))
+          required = {"instant-demo", "demoCsv", "runDemo", "loadDemoSample", "downloadDemo"}
+          missing = required - parser.ids
+          if missing:
+              raise SystemExit(f"Missing demo elements: {', '.join(sorted(missing))}")
+          if not parser.scripts or not any("function processCsv" in script for script in parser.scripts):
+              raise SystemExit("The local CSV demo script was not found.")
+          Path("/tmp/supplier-preflight-demo.js").write_text("\n".join(parser.scripts), encoding="utf-8")
+          print("Public page structure and demo controls validated.")
+          PY
+          node --check /tmp/supplier-preflight-demo.js
+          echo "Public site validation passed."
